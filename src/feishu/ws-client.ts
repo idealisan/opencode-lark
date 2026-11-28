@@ -6,6 +6,7 @@
 
 import * as Lark from "@larksuiteoapi/node-sdk"
 import { createLogger } from "../utils/logger.js"
+import { resolveFeishuDomain } from "./domain.js"
 import type { FeishuMessageEvent, FeishuCardAction } from "../types.js"
 import { buildInteractiveCallbackResponse } from "./interactive-card-response.js"
 const logger = createLogger("feishu-ws")
@@ -99,6 +100,9 @@ export function createFeishuWSGateway(options: WSClientOptions) {
   const wsClient = new Lark.WSClient({
     appId,
     appSecret,
+    // An app created on Lark international cannot connect via the domestic
+    // Feishu endpoint (1000040351 "Incorrect domain name").
+    domain: resolveFeishuDomain() === "lark" ? Lark.Domain.Lark : Lark.Domain.Feishu,
     loggerLevel: Lark.LoggerLevel.info,
   })
 

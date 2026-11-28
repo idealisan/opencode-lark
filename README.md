@@ -384,6 +384,7 @@ Navigate to **Development Config → Event Subscriptions → Callback Subscripti
 |----------|----------|---------|-------------|
 | `FEISHU_APP_ID` | yes | | Feishu App ID |
 | `FEISHU_APP_SECRET` | yes | | Feishu App Secret |
+| `FEISHU_DOMAIN` | no | `feishu` | `feishu` for domestic Feishu (`open.feishu.cn`), `lark` for international Lark (`open.larksuite.com`). Using the wrong domain makes the WebSocket connection fail with `1000040351` ("Incorrect domain name") |
 | `OPENCODE_SERVER_URL` | no | `http://localhost:4096` | opencode server URL (v2 serves the API under `/api`) |
 | `OPENCODE_SERVER_USERNAME` | no | `opencode` | Basic-auth username for the opencode server |
 | `OPENCODE_SERVER_PASSWORD` | **yes** (opencode v2) | | Basic-auth password for the opencode server. Without it the server answers `401` and opencode-lark reports the server as unreachable |

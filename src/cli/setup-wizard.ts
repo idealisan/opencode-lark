@@ -178,6 +178,7 @@ export async function runSetupWizard(): Promise<void> {
 
     let appId = ""
     let appSecret = ""
+    let domain: "feishu" | "lark" = process.env.FEISHU_DOMAIN === "lark" ? "lark" : "feishu"
 
     if (process.stdin.isTTY) {
       const choice = (await rl.question(
@@ -191,6 +192,7 @@ export async function runSetupWizard(): Promise<void> {
         if (result) {
           appId = result.appId
           appSecret = result.appSecret
+          domain = result.domain ?? "feishu"
           process.stdout.write(green(`  ✓ 应用创建成功: ${appId}`) + "\n\n")
         } else {
           process.stdout.write(red("  扫码未完成，回退到手动输入。") + "\n")
@@ -300,6 +302,7 @@ export async function runSetupWizard(): Promise<void> {
       const lines: string[] = [
         `FEISHU_APP_ID=${appId}`,
         `FEISHU_APP_SECRET=${appSecret}`,
+        `FEISHU_DOMAIN=${domain}`,
       ]
       if (serverUrl !== FALLBACK_URL) {
         lines.push(`OPENCODE_SERVER_URL=${serverUrl}`)
@@ -316,6 +319,7 @@ export async function runSetupWizard(): Promise<void> {
       // Set on process.env so loadConfig() picks them up immediately
       process.env.FEISHU_APP_ID = appId
       process.env.FEISHU_APP_SECRET = appSecret
+      process.env.FEISHU_DOMAIN = domain
       if (serverUrl !== FALLBACK_URL) {
         process.env.OPENCODE_SERVER_URL = serverUrl
       }

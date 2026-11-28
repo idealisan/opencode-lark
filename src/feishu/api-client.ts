@@ -4,6 +4,7 @@
  */
 
 import { createLogger } from "../utils/logger.js"
+import { feishuOpenApiBase } from "./domain.js"
 import type { FeishuMessageBody, FeishuApiResponse } from "../types.js"
 
 const logger = createLogger("feishu-api")
@@ -11,7 +12,8 @@ const logger = createLogger("feishu-api")
 /** Per-request timeout for the Feishu REST API. */
 const FEISHU_REQUEST_TIMEOUT_MS = 15_000
 
-const FEISHU_BASE_URL = "https://open.feishu.cn/open-apis"
+// Resolved per call: the .env file is loaded after modules are imported.
+const FEISHU_BASE_URL = () => feishuOpenApiBase()
 
 export const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024 // 50 MB
 
@@ -62,7 +64,7 @@ async function downloadResourceImpl(
 
   const urlPath = `/im/v1/messages/${messageId}/resources/${fileKey}?type=${type}`
 
-  const response = await fetch(`${FEISHU_BASE_URL}${urlPath}`, {
+  const response = await fetch(`${FEISHU_BASE_URL()}${urlPath}`, {
     method: "GET",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -192,7 +194,7 @@ export function createFeishuApiClient(options: FeishuApiClientOptions): FeishuAp
     let response: Response
     try {
       response = await fetch(
-        `${FEISHU_BASE_URL}/auth/v3/tenant_access_token/internal`,
+        `${FEISHU_BASE_URL()}/auth/v3/tenant_access_token/internal`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -239,7 +241,7 @@ export function createFeishuApiClient(options: FeishuApiClientOptions): FeishuAp
 
     let response: Response
     try {
-      response = await fetch(`${FEISHU_BASE_URL}${urlPath}`, {
+      response = await fetch(`${FEISHU_BASE_URL()}${urlPath}`, {
         method,
         headers: {
           "Content-Type": "application/json",
@@ -344,7 +346,7 @@ export function createFeishuApiClient(options: FeishuApiClientOptions): FeishuAp
       form.append("image_type", imageType)
       form.append("image", new Blob([imageData]), "image.png")
 
-      const response = await fetch(`${FEISHU_BASE_URL}/im/v1/images`, {
+      const response = await fetch(`${FEISHU_BASE_URL()}/im/v1/images`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
         body: form,
@@ -364,7 +366,7 @@ export function createFeishuApiClient(options: FeishuApiClientOptions): FeishuAp
       form.append("file_name", fileName)
       form.append("file", new Blob([fileData]), fileName)
 
-      const response = await fetch(`${FEISHU_BASE_URL}/im/v1/files`, {
+      const response = await fetch(`${FEISHU_BASE_URL()}/im/v1/files`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
         body: form,
