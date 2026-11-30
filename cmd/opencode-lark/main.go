@@ -167,7 +167,10 @@ func run(log *logging.Logger) error {
 	}
 	defer store.Close()
 	_ = store.ValidateAndCleanupStale(ctx, gateway)
-	_ = store.Cleanup(30 * time.Minute)
+	// A chat→session binding is a long-lived resource: users come back after
+	// hours. 30 minutes of inactivity wiped bindings and left /状态 empty;
+	// stale sessions are already handled by ValidateAndCleanupStale above.
+	_ = store.Cleanup(7 * 24 * time.Hour)
 
 	// Phase 3: Feishu client and bot identity.
 	client := feishu.NewClient(cfg.Feishu.AppID, cfg.Feishu.AppSecret, cfg.Feishu.Domain, feishu.WithLogger(log))

@@ -191,9 +191,10 @@ func rawCard(card string) map[string]any {
 // card.action.trigger response, so Feishu updates the card atomically with the
 // callback instead of racing a separate PATCH (which leaves stale state).
 func CardCallbackResponse(cardJSON string) map[string]any {
+	// The updated card itself is the feedback — a generic "已更新" toast is
+	// confusing noise (users asked what it meant). No toast here.
 	return map[string]any{
-		"toast": map[string]any{"type": "info", "content": "已更新"},
-		"card":  map[string]any{"type": "raw", "data": rawCard(cardJSON)},
+		"card": map[string]any{"type": "raw", "data": rawCard(cardJSON)},
 	}
 }
 

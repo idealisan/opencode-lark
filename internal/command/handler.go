@@ -139,31 +139,59 @@ func cmdStatus(c *Context) (string, bool) {
 		return "读取状态失败：" + err.Error(), true
 	}
 	var b strings.Builder
-	b.WriteString("会话状态：\n")
-	for id, st := range statuses {
-		fmt.Fprintf(&b, "- %s: %s\n", id, st.Type)
-	}
+	b.WriteString("📊 会话状态\n\n")
 	if c.SessionID == "" {
+		if len(statuses) == 0 {
+			b.WriteString("当前没有运行中的会话。\n")
+		} else {
+			b.WriteString("运行中的会话：\n")
+			for id, st := range statuses {
+				fmt.Fprintf(&b, "- %s：%s\n", id, st.Type)
+			}
+		}
+		b.WriteString("本聊天尚未绑定 opencode 会话——发一条消息或点「新建会话」即可绑定。")
 		return b.String(), true
 	}
-	fmt.Fprintf(&b, "当前会话：%s\n", c.SessionID)
+
+	// The bound session is the subject. Show its state once, from the status
+	// map (busy/type) or "空闲" when it is not running — never both.
+	state := "空闲"
+	if st, ok := statuses[c.SessionID]; ok {
+		state = st.Type
+	}
+	fmt.Fprintf(&b, "当前会话：%s\n状态：%s\n", c.SessionID, state)
+
 	// GetSession returns (nil, nil) on 404 — a bound session may have been
 	// deleted on the server without the bridge noticing.
 	if session, err := c.Gateway.GetSession(c.Ctx, c.SessionID); err == nil && session != nil {
 		if session.Title != "" {
-			fmt.Fprintf(&b, "会话标题：%s\n", session.Title)
+			fmt.Fprintf(&b, "标题：%s\n", session.Title)
 		}
 		if session.Model.ProviderID != "" && session.Model.ID != "" {
-			fmt.Fprintf(&b, "模型：%s/%s\n", session.Model.ProviderID, session.Model.ID)
+			model := session.Model.ProviderID + "/" + session.Model.ID
+			if session.Model.Variant != "" && session.Model.Variant != "default" {
+				model += " (" + session.Model.Variant + ")"
+			}
+			fmt.Fprintf(&b, "模型：%s\n", model)
 		}
 	}
-	if len(statuses) == 0 {
-		b.WriteString("会话空闲\n")
-	}
+
 	// limit<=0 makes Gateway omit the limit query param, so this is the real
 	// total rather than the 5 messages the JS status card reads for tokens.
 	if msgs, err := c.Gateway.Messages(c.Ctx, c.SessionID, 0, ""); err == nil {
 		fmt.Fprintf(&b, "历史消息：%d 条\n", len(msgs))
+	}
+
+	// Other running sessions (not the bound one), if any.
+	var others []string
+	for id, st := range statuses {
+		if id != c.SessionID {
+			others = append(others, fmt.Sprintf("- %s：%s", id, st.Type))
+		}
+	}
+	if len(others) > 0 {
+		b.WriteString("\n其他运行中的会话：\n")
+		b.WriteString(strings.Join(others, "\n"))
 	}
 	return b.String(), true
 }

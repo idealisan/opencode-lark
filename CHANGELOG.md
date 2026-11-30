@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.6.14 (2026-11-30)
+
+### Fixed
+- **/状态输出**：重写为清晰结构（会话→状态→标题→模型→历史消息，其他运行会话单列），去掉原来"没有运行中会话"与"当前会话详情"和两次"会话空闲"自相矛盾的堆叠。
+- **"已更新" toast**：移除回调响应里无意义的通用 toast。
+- **会话绑定丢失**：空闲清理从 30 分钟改为 7 天——原来离开半小时后回来绑定就被清掉，导致 /状态、/abort 等拿不到会话。
+- **/状态空结果**：无活跃会话/未绑定时给出明确提示，不再是空白的"会话状态："。
+
 ## 0.6.13 (2026-11-30)
 
 ### Fixed
