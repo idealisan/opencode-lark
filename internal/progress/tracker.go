@@ -30,10 +30,12 @@ func (t *Tracker) Start(ctx context.Context, messageID string) {
 			return
 		case <-time.After(800 * time.Millisecond):
 		}
-		_ = t.client.AddReaction(ctx, messageID, "Typing")
-		t.mu.Lock()
-		t.reactions[messageID] = "Typing"
-		t.mu.Unlock()
+		id, err := t.client.AddReaction(ctx, messageID, "Typing")
+		if err == nil && id != "" {
+			t.mu.Lock()
+			t.reactions[messageID] = id
+			t.mu.Unlock()
+		}
 	}()
 }
 

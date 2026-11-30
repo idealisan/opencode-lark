@@ -228,10 +228,17 @@ func (c *Client) UpdateMessage(ctx context.Context, messageID, content string) e
 	return err
 }
 
-func (c *Client) AddReaction(ctx context.Context, messageID, emoji string) error {
-	_, err := c.request(ctx, http.MethodPost, "/im/v1/messages/"+url.PathEscape(messageID)+"/reactions", nil,
+func (c *Client) AddReaction(ctx context.Context, messageID, emoji string) (string, error) {
+	out, err := c.request(ctx, http.MethodPost, "/im/v1/messages/"+url.PathEscape(messageID)+"/reactions", nil,
 		map[string]any{"reaction_type": map[string]string{"emoji_type": emoji}})
-	return err
+	if err != nil {
+		return "", err
+	}
+	var d struct {
+		ReactionID string `json:"reaction_id"`
+	}
+	_ = json.Unmarshal(out.Data, &d)
+	return d.ReactionID, nil
 }
 
 func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID string) error {

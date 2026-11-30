@@ -155,6 +155,7 @@ func (b *Bridge) ForwardSession(ctx context.Context, sessionID string) {
 		return
 	}
 	chatID := strings.SplitN(key, ":", 2)[0]
+	b.log.Info("forwarding external session %s to chat %s", sessionID, chatID)
 	b.proc.Own(sessionID)
 	var full string
 	var unsub func()

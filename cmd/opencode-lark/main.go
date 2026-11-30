@@ -234,7 +234,6 @@ func run(log *logging.Logger) error {
 
 	// Session observer for TUI-initiated sessions.
 	obs := session.NewObserver(gateway, log, func(id string) {
-		log.Info("observed external session: %s", id)
 		bridge.ForwardSession(context.Background(), id)
 	})
 	go obs.Run(ctx)

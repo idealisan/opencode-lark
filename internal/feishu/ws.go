@@ -309,6 +309,10 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			continue
 		}
 		var result map[string]any
+		// Log every non-event frame so we can see whether card callbacks arrive.
+		if typ != "event" {
+			fmt.Printf("[ws] frame type=%s headers=%v payload=%s\n", typ, frame.Headers, string(payload))
+		}
 		if typ == "card" {
 			result = w.handleCard(payload)
 		}

@@ -12,7 +12,7 @@ import (
 func TestCardFrameRoundTrip(t *testing.T) {
 	payload := map[string]any{
 		"action": map[string]any{
-			"tag": "button",
+			"tag":   "button",
 			"value": map[string]any{"action": "command_execute", "command": "/new", "menu": "help"},
 		},
 		"operator": map[string]any{"open_id": "ou_1"},
