@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,6 +20,7 @@ type Gateway struct {
 	baseURL    string
 	authHeader string
 	directory  string
+	dirMu      sync.RWMutex
 	client     *http.Client
 	stream     *http.Client
 	log        interface {
@@ -54,8 +56,24 @@ func NewGateway(baseURL, username, password, directory string, loggers ...interf
 	return gateway
 }
 
-func (g *Gateway) Directory() string { return g.directory }
-func (g *Gateway) BaseURL() string   { return g.baseURL }
+func (g *Gateway) Directory() string {
+	g.dirMu.RLock()
+	defer g.dirMu.RUnlock()
+	return g.directory
+}
+
+// SetDirectory changes the working directory used for session discovery,
+// creation and model/agent lookups (the /项目 command).
+func (g *Gateway) SetDirectory(dir string) {
+	g.dirMu.Lock()
+	defer g.dirMu.Unlock()
+	g.directory = strings.TrimRight(strings.TrimSpace(dir), "/")
+}
+
+// dir is the read helper used by request builders.
+func (g *Gateway) dir() string { return g.Directory() }
+
+func (g *Gateway) BaseURL() string { return g.baseURL }
 
 type apiError struct {
 	Status int
@@ -128,6 +146,11 @@ type Session struct {
 	Title    string `json:"title"`
 	Agent    string `json:"agent"`
 	ParentID string `json:"parentID"`
+	Model    struct {
+		ProviderID string `json:"providerID"`
+		ID         string `json:"id"`
+		Variant    string `json:"variant,omitempty"`
+	} `json:"model"`
 	Location struct {
 		Directory string `json:"directory"`
 	} `json:"location"`
@@ -140,7 +163,7 @@ type Session struct {
 
 func (g *Gateway) ListSessions(ctx context.Context, parentID string) ([]Session, error) {
 	q := url.Values{}
-	q.Set("directory", g.directory)
+	q.Set("directory", g.dir())
 	if parentID != "" {
 		q.Set("parentID", parentID)
 	}
@@ -186,8 +209,10 @@ func (g *Gateway) GetSession(ctx context.Context, id string) (*Session, error) {
 
 func (g *Gateway) CreateSession(ctx context.Context, title string) (*Session, error) {
 	body := map[string]any{"title": title}
-	if info, err := os.Stat(g.directory); err == nil && info.IsDir() {
-		body["location"] = map[string]string{"directory": g.directory}
+	if dir := g.dir(); dir != "" {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			body["location"] = map[string]string{"directory": dir}
+		}
 	}
 	raw, err := g.request(ctx, http.MethodPost, "/api/session", nil, body)
 	if err != nil {
@@ -260,14 +285,18 @@ type Model struct {
 	ID         string `json:"id"`
 	ProviderID string `json:"providerID"`
 	Name       string `json:"name"`
-	Context    struct {
+	Enabled    *bool  `json:"enabled,omitempty"`
+	Variants   []struct {
+		ID string `json:"id"`
+	} `json:"variants,omitempty"`
+	Context struct {
 		Context int `json:"context"`
 	} `json:"limit"`
 }
 
 func (g *Gateway) ListModels(ctx context.Context) ([]Model, error) {
 	q := url.Values{}
-	q.Set("location[directory]", g.directory)
+	q.Set("location[directory]", g.dir())
 	raw, err := g.request(ctx, http.MethodGet, "/api/model", q, nil)
 	if err != nil {
 		return nil, err

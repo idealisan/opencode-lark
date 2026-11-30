@@ -23,8 +23,11 @@ type Buffer struct {
 }
 
 func New(wait time.Duration, flush func(string, []Item)) *Buffer {
-	if wait <= 0 {
-		wait = 10 * time.Second
+	// A non-positive wait means "no debouncing": the timer fires almost
+	// immediately. Callers that want to disable debouncing entirely should not
+	// call Add at all, but this keeps New() free of surprising 10s defaults.
+	if wait < 0 {
+		wait = 0
 	}
 	return &Buffer{wait: wait, flush: flush, pending: map[string][]Item{}, timers: map[string]*time.Timer{}}
 }

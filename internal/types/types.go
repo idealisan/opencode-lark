@@ -58,6 +58,7 @@ type FeishuCardAction struct {
 	} `json:"action"`
 	OpenMessageID string `json:"open_message_id"`
 	OpenChatID    string `json:"open_chat_id"`
+	EventID       string `json:"event_id,omitempty"`
 	Operator      struct {
 		OpenID string `json:"open_id"`
 	} `json:"operator"`

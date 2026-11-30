@@ -3,6 +3,7 @@ package subagent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -86,6 +87,92 @@ func (t *Tracker) SummaryWithLinks(ctx context.Context) string {
 		fmt.Fprintf(&outWriter{&out}, "- %s · %s（%s）%s\n", task.Agent, task.Prompt, task.Status, link)
 	}
 	return out
+}
+
+// ChildSessionID resolves the real opencode child session id for a discovered
+// subtask, looking it up once via /api/session and caching it on the task.
+func (t *Tracker) ChildSessionID(ctx context.Context, callID string) string {
+	t.mu.Lock()
+	task := t.tasks[callID]
+	t.mu.Unlock()
+	if task == nil {
+		return ""
+	}
+	if task.SessionID != "" {
+		return task.SessionID
+	}
+	children, err := t.gateway.Children(ctx, callID)
+	if err != nil || len(children) == 0 {
+		return ""
+	}
+	t.mu.Lock()
+	task.SessionID = children[0].ID
+	t.mu.Unlock()
+	return task.SessionID
+}
+
+// GetChildMessages returns a compact, display-ready summary of a child
+// session's messages, for the view_subagent card.
+func (t *Tracker) GetChildMessages(ctx context.Context, sessionID string, limit int) ([]MessageSummary, error) {
+	msgs, err := t.gateway.Messages(ctx, sessionID, limit, "asc")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MessageSummary, 0, len(msgs))
+	for _, raw := range msgs {
+		var m struct {
+			Role string `json:"role"`
+			Info struct {
+				Role string `json:"role"`
+			} `json:"info"`
+			Text      string `json:"text"`
+			ToolCalls []any  `json:"toolCalls"`
+			Parts     []struct {
+				Type  string `json:"type"`
+				Text  string `json:"text"`
+				State struct {
+					Status string `json:"status"`
+				} `json:"state"`
+			} `json:"parts"`
+		}
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		role := m.Info.Role
+		if role == "" {
+			role = m.Role
+		}
+		text := m.Text
+		if text == "" {
+			for _, p := range m.Parts {
+				if p.Type == "text" && p.Text != "" {
+					text += p.Text
+				}
+			}
+		}
+		if text == "" {
+			continue
+		}
+		summary := MessageSummary{Role: role, Text: text}
+		for _, tc := range m.ToolCalls {
+			name := "unknown"
+			if obj, ok := tc.(map[string]any); ok {
+				if n, ok := obj["name"].(string); ok && n != "" {
+					name = n
+				}
+			}
+			summary.ToolCalls = append(summary.ToolCalls, name)
+		}
+		out = append(out, summary)
+	}
+	return out, nil
+}
+
+// MessageSummary is one message in the view_subagent card.
+type MessageSummary struct {
+	Role      string
+	Text      string
+	ToolCalls []string
 }
 
 // GetTask returns a task by child session id.

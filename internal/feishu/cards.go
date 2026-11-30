@@ -2,6 +2,8 @@ package feishu
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"github.com/idealisan/opencode-lark-go/internal/types"
 )
@@ -47,8 +49,9 @@ func cardJSON(v map[string]any) string {
 	return string(b)
 }
 
-// BuildThinkingCard mirrors card-builder.ts buildThinkingCard.
-func BuildThinkingCard() string {
+// BuildThinkingIndicator is the "thinking..." placeholder card (unused by the
+// bridge — progress is shown with a Typing reaction and the streaming card).
+func BuildThinkingIndicator() string {
 	return cardJSON(map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true},
 		"header":   header("🤔 思考中...", "blue"),
@@ -66,6 +69,17 @@ func BuildResponseCard(msg string) string {
 		"config":   map[string]any{"wide_screen_mode": true},
 		"header":   header("✅ 回复", "green"),
 		"elements": []map[string]any{{"tag": "div", "text": larkMd(msg)}},
+	})
+}
+
+// BuildFinalResponseCard mirrors buildFinalResponseCard: a plain markdown
+// card (no header) for forwarding a TUI-originated reply. Crucially it runs
+// toFeishuMarkdown so headings/lists/code render instead of showing literal
+// "##" and backticks as a plain-text message would.
+func BuildFinalResponseCard(text string) string {
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"elements": []map[string]any{{"tag": "markdown", "content": ToFeishuMarkdown(text)}},
 	})
 }
 
@@ -183,6 +197,16 @@ func rawCard(card string) map[string]any {
 	return out
 }
 
+// CardCallbackResponse wraps a card JSON string as the `card` field of a
+// card.action.trigger response, so Feishu updates the card atomically with the
+// callback instead of racing a separate PATCH (which leaves stale state).
+func CardCallbackResponse(cardJSON string) map[string]any {
+	return map[string]any{
+		"toast": map[string]any{"type": "info", "content": "已更新"},
+		"card":  map[string]any{"type": "raw", "data": rawCard(cardJSON)},
+	}
+}
+
 func buildPermissionResultCard(reply string) string {
 	labels := map[string]string{"once": "Allowed (once)", "always": "Always allowed", "reject": "Rejected"}
 	label := labels[reply]
@@ -217,7 +241,7 @@ func BuildHelpCard() string {
 		cmd("🔌 连接会话", "default", "/sessions"),
 		cmd("⏹ 打断当前任务", "danger", "/abort"),
 		cmd("🧠 模型菜单", "default", "/模型"),
-		cmd("🛌 定时关闭", "default", "/自动关闭"),
+		cmd("🛌 定时关闭", "default", "/定时关闭"),
 		cmd("🗜 压缩上下文", "default", "/compact"),
 		cmd("🔄 更新 opencode", "default", "/更新"),
 	)
@@ -234,6 +258,10 @@ func BuildHelpCard() string {
 		"elements": []map[string]any{
 			markdown("**选择要执行的命令：**"),
 			row1, row2,
+			// Mirrors the "打字命令" hint line in command-handler.ts. The
+			// dynamic opencode command list is intentionally omitted: this
+			// builder has no gateway access and its signature is fixed.
+			markdown("_打字命令：`/状态` · `/模式 [build|plan]` · `/思考 [default|low|high|max]` · `/回复 [简洁|标准]` · `/clear` · `/bind <会话ID>` · `/connect <会话ID>` · `/模型 [provider] [页码]` · `/定时关闭 [不关闭|15|30|60|马上]`_"),
 		},
 	})
 }
@@ -251,4 +279,326 @@ func splitLines(s string) []string {
 	}
 	out = append(out, cur)
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// Model menu — ported from command-handler.ts buildProviderCard / buildModelCard
+// / buildModelSelectedCard. The model menu is a two-level, self-updating card:
+// level 1 lists providers, level 2 lists a provider's models (12/page, free
+// first). Every button carries the menu id so navigation patches in place.
+// ---------------------------------------------------------------------------
+
+// ModelOption is the minimal model reference the cards need.
+type ModelOption struct {
+	ProviderID string
+	ID         string
+	Name       string
+	Free       bool
+}
+
+func modelMenuValue(menuID, command string) map[string]any {
+	return map[string]any{"action": "model_menu", "menu": menuID, "command": command}
+}
+
+// BuildModelProviderCard is level 1: one button per provider (3 per row).
+func BuildModelProviderCard(providers []string, models []ModelOption, currentProvider, currentName, menuID, notice string) string {
+	head := "**第 1 步：选择 provider**"
+	if currentName != "" {
+		head = "**当前模型：** " + currentName + "\n" + head
+	}
+	if notice != "" {
+		head = notice + "\n" + head
+	}
+	elements := []map[string]any{markdown(head)}
+	for i := 0; i < len(providers); i += 3 {
+		chunk := providers[i:min(i+3, len(providers))]
+		bs := make([]map[string]any, 0, len(chunk))
+		for _, p := range chunk {
+			count := 0
+			free := 0
+			for _, m := range models {
+				if m.ProviderID == p {
+					count++
+					if m.Free {
+						free++
+					}
+				}
+			}
+			label := p
+			if free > 0 && free < count {
+				label = fmt.Sprintf("%s (%d, 免费 %d)", p, count, free)
+			} else {
+				label = fmt.Sprintf("%s (%d)", p, count)
+			}
+			typ := "default"
+			if p == currentProvider {
+				typ = "primary"
+				label = "✅ " + label
+			}
+			bs = append(bs, button(label, typ, modelMenuValue(menuID, "/模型 "+p)))
+		}
+		elements = append(elements, actions(bs...))
+	}
+	elements = append(elements,
+		actions(button("← 返回命令菜单", "default", map[string]any{"action": "command_execute", "menu": menuID, "command": "/help"})),
+		markdown("_点一个 provider 进去看它的模型；也可以 `/模型 <关键词>` 直接搜_"),
+	)
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("🧠 模型菜单", "blue"),
+		"elements": elements,
+	})
+}
+
+// BuildModelCard is level 2: one button per model (4 per row), paged.
+func BuildModelCard(models []ModelOption, title string, total, page, pages int, provider, current, menuID, notice string) string {
+	head := fmt.Sprintf("**第 2 步：%s**（共 %d 个，第 %d/%d 页）\n**当前模型：** %s", title, total, page, pages, current)
+	if notice != "" {
+		head = notice + "\n" + head
+	}
+	elements := []map[string]any{markdown(head)}
+	for i := 0; i < len(models); i += 4 {
+		chunk := models[i:min(i+4, len(models))]
+		bs := make([]map[string]any, 0, len(chunk))
+		for _, m := range chunk {
+			label := m.Name
+			if len(label) > 40 {
+				label = label[:39] + "…"
+			}
+			typ := "default"
+			if current != "" && m.ProviderID+"/"+m.ID == current {
+				typ = "primary"
+				label = "✅ " + label
+			}
+			bs = append(bs, button(label, typ, modelMenuValue(menuID, "/模型 "+m.ProviderID+"|"+m.ID)))
+		}
+		elements = append(elements, actions(bs...))
+	}
+
+	back := button("← 返回 provider 列表", "default", modelMenuValue(menuID, "/模型"))
+	if pages > 1 && provider != "" {
+		nav := []map[string]any{back}
+		if page > 1 {
+			nav = append(nav, button(fmt.Sprintf("← 上一页 (%d)", page-1), "default", modelMenuValue(menuID, fmt.Sprintf("/模型 %s %d", provider, page-1))))
+		}
+		if page < pages {
+			nav = append(nav, button(fmt.Sprintf("下一页 (%d) →", page+1), "primary", modelMenuValue(menuID, fmt.Sprintf("/模型 %s %d", provider, page+1))))
+		}
+		elements = append(elements, actions(nav...))
+	} else {
+		elements = append(elements, actions(back))
+	}
+	elements = append(elements, markdown("_点模型即切换_"))
+
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("🧠 模型菜单", "blue"),
+		"elements": elements,
+	})
+}
+
+// BuildModelSelectedCard shows the result of a switch instead of another list.
+func BuildModelSelectedCard(notice, current, currentName, menuID string) string {
+	return cardJSON(map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": header("🧠 模型已切换", "green"),
+		"elements": []map[string]any{
+			markdown(fmt.Sprintf("%s\n**当前模型：** %s\n**显示名：** %s", notice, current, currentName)),
+			actions(button("🔄 重新选择", "default", modelMenuValue(menuID, "/模型"))),
+		},
+	})
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// BuildThinkingCard mirrors command-handler.ts buildThinkingCard: one button
+// per reasoning variant, with "default" first and the current one highlighted.
+func BuildThinkingCard(variants []string, current, menuID, notice string) string {
+	all := append([]string{"default"}, variants...)
+	seen := map[string]bool{"default": true}
+	uniq := []string{"default"}
+	for _, v := range variants {
+		if v != "default" && !seen[v] {
+			seen[v] = true
+			uniq = append(uniq, v)
+		}
+	}
+	_ = all
+	bs := make([]map[string]any, 0, len(uniq))
+	for _, v := range uniq {
+		typ := "default"
+		label := v
+		if v == current {
+			typ = "primary"
+			label = "✅ " + label
+		}
+		bs = append(bs, button(label, typ,
+			map[string]any{"action": "command_execute", "menu": menuID, "command": "/思考 " + v}))
+	}
+	head := fmt.Sprintf("**当前：%s**\n思考级别（推理强度）：", current)
+	if notice != "" {
+		head = notice + "\n**当前：" + current + "**"
+	} else if len(uniq) <= 1 {
+		head = "**当前模型没有可选的思考级别。**"
+	}
+	elements := []map[string]any{markdown(head)}
+	if len(uniq) > 1 {
+		elements = append(elements, actions(bs...), markdown("_default 表示用模型自己的默认值_"))
+	} else {
+		elements = append(elements, actions(button("🧠 换个模型", "default",
+			map[string]any{"action": "model_menu", "menu": menuID, "command": "/模型"})))
+	}
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("💭 思考级别", "blue"),
+		"elements": elements,
+	})
+}
+
+// BuildSubAgentCard shows the transcript of a child (sub-agent) session.
+// Like the JS builder it prefixes the supplied description with a 🔍 badge.
+func BuildSubAgentCard(title, content string) string {
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("🔍 "+title, "blue"),
+		"elements": []map[string]any{markdown(content)},
+	})
+}
+
+// BuildUpgradeRestartResultCard is the card posted after opencode_restart.
+func BuildUpgradeRestartResultCard(outcome, version string) string {
+	title, template, body := "🔄 opencode 服务已重启", "green", "新版本已生效。"
+	switch outcome {
+	case "later":
+		title, template, body = "⏳ 稍后重启", "blue", "新版本会在下一条消息时启动。"
+	case "failed":
+		title, template, body = "❌ 服务没有启动", "red", "请手动检查 opencode 服务。"
+	}
+	if version != "" {
+		body = "版本 " + version + "。" + body
+	}
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header(title, template),
+		"elements": []map[string]any{markdown(body)},
+	})
+}
+
+func BuildUpgradeProgressCard(notice string) string {
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("⬆️ 更新 opencode", "blue"),
+		"elements": []map[string]any{markdown(notice)},
+	})
+}
+
+func BuildUpgradeNoopCard(version string) string {
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("✅ opencode 已是最新版本", "green"),
+		"elements": []map[string]any{markdown("当前版本 " + version + "，无需更新。")},
+	})
+}
+
+func BuildUpgradeFailedCard(message string) string {
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("❌ 更新失败", "red"),
+		"elements": []map[string]any{markdown(message)},
+	})
+}
+
+// BuildUpgradeRestartCard offers "立即重启 / 稍后" after a successful upgrade.
+func BuildUpgradeRestartCard(version string, elapsedSeconds int) string {
+	return cardJSON(map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": header("✅ opencode 已更新", "green"),
+		"elements": []map[string]any{
+			markdown(fmt.Sprintf("**已更新到 %s**（用时 %ds）。\n旧服务已停止，新版本要重启服务后才生效。", version, elapsedSeconds)),
+			actions(
+				button("🔄 立即重启", "primary", map[string]any{"action": "opencode_restart", "choice": "now", "version": version}),
+				button("⏳ 稍后", "default", map[string]any{"action": "opencode_restart", "choice": "later", "version": version}),
+			),
+		},
+	})
+}
+
+// SessionOption is the minimal session reference the connect cards need.
+type SessionOption struct {
+	ID        string
+	Title     string
+	Directory string
+	Updated   int64
+}
+
+func sessionConnectValue(menuID, command string) map[string]any {
+	return map[string]any{"action": "session_connect", "menu": menuID, "command": command}
+}
+
+// BuildProjectsCard is level 1 of /sessions: one button per project directory.
+func BuildProjectsCard(projects []string, counts map[string]int, menuID string) string {
+	elements := []map[string]any{markdown("**第 1 步：选择项目**\n点一个项目，再选它的会话。")}
+	for i := 0; i < len(projects); i += 2 {
+		chunk := projects[i:min(i+2, len(projects))]
+		bs := make([]map[string]any, 0, len(chunk))
+		for _, d := range chunk {
+			name := d
+			if idx := strings.LastIndex(d, "/"); idx >= 0 {
+				name = d[idx+1:]
+			}
+			if name == "" {
+				name = "（未知项目）"
+			}
+			label := fmt.Sprintf("📁 %s (%d)", name, counts[d])
+			bs = append(bs, button(label, "default",
+				sessionConnectValue(menuID, "/sessions "+d)))
+		}
+		elements = append(elements, actions(bs...))
+	}
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("📂 选择项目", "blue"),
+		"elements": elements,
+	})
+}
+
+// BuildSessionsCard is level 2: one button per session in a project.
+func BuildSessionsCard(sessions []SessionOption, menuID, directory string) string {
+	title := "📋 选择会话"
+	head := "**点击连接到对应会话：**"
+	if directory != "" {
+		name := directory
+		if idx := strings.LastIndex(directory, "/"); idx >= 0 {
+			name = directory[idx+1:]
+		}
+		title = "📋 " + name + " 的会话"
+		head = fmt.Sprintf("**第 2 步：%s 的会话**（共 %d 个）", name, len(sessions))
+	}
+	elements := []map[string]any{markdown(head)}
+	if len(sessions) > 20 {
+		sessions = sessions[:20]
+	}
+	for _, s := range sessions {
+		label := s.Title
+		if label == "" {
+			label = "未命名会话"
+		}
+		if len([]rune(label)) > 30 {
+			label = string([]rune(label)[:30]) + "…"
+		}
+		elements = append(elements, actions(button(label, "default",
+			sessionConnectValue(menuID, "/connect "+s.ID))))
+	}
+	elements = append(elements, actions(button("← 返回项目列表", "default",
+		sessionConnectValue(menuID, "/sessions"))))
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header(title, "blue"),
+		"elements": elements,
+	})
 }

@@ -45,6 +45,15 @@ func (t *Tracker) Start(ctx context.Context, messageID string) {
 		t.mu.Lock()
 		if err != nil {
 			delete(t.reactions, messageID)
+		} else if _, stillActive := t.reactions[messageID]; !stillActive {
+			// Stop() ran while AddReaction was in flight. The reaction was
+			// added after Stop looked at the map (id was still ""), so nobody
+			// removed it — do it here instead of leaking it on the message.
+			t.mu.Unlock()
+			if delErr := t.client.DeleteReaction(ctx, messageID, reactionID); delErr != nil && t.log != nil {
+				t.log.Warn("remove stale typing reaction: %v", delErr)
+			}
+			return
 		} else {
 			t.reactions[messageID] = reactionID
 		}

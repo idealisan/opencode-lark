@@ -191,9 +191,12 @@ func defaultConfig() Config {
 			EncryptKey:        env("FEISHU_ENCRYPT_KEY", ""),
 			Domain:            domain,
 		},
-		DefaultAgent:      "build",
-		DataDir:           "./data",
-		MessageDebounceMs: 10000,
+		DefaultAgent: "build",
+		DataDir:      "./data",
+		// Off by default, matching the TypeScript bridge (debounce is opt-in).
+		// A non-zero value still merges rapid messages, but never delays the
+		// common case of a single message after a turn ends.
+		MessageDebounceMs: 0,
 		Opencode: &OpencodeConfig{
 			URL:      env("OPENCODE_SERVER_URL", "http://127.0.0.1:4096"),
 			Username: env("OPENCODE_SERVER_USERNAME", "opencode"),

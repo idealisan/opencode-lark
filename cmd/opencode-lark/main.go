@@ -161,6 +161,15 @@ func run(log *logging.Logger) error {
 
 	// Card action callback: route to the form/question/permission handler.
 	poller := interactive.New(gateway, client, "", log)
+	// Route form/permission cards to the chat actually bound to the session,
+	// not whichever chat happened to send the last message.
+	poller.SetChatForSession(func(sessionID string) string {
+		key, err := store.FindBySession(ctx, sessionID)
+		if err != nil || key == "" {
+			return ""
+		}
+		return strings.SplitN(key, ":", 2)[0]
+	})
 	go poller.Run(ctx)
 	defer poller.Close()
 
@@ -181,6 +190,7 @@ func run(log *logging.Logger) error {
 		act := &types.FeishuCardAction{
 			OpenMessageID: sv(contextMap, "open_message_id"),
 			OpenChatID:    sv(contextMap, "open_chat_id"),
+			EventID:       sv(body, "event_id"),
 		}
 		if act.OpenMessageID == "" {
 			act.OpenMessageID = sv(body, "open_message_id")
@@ -203,13 +213,21 @@ func run(log *logging.Logger) error {
 				act.Action.FormValue = fv
 			}
 		}
-		response := feishu.BuildInteractiveCallbackResponse(act)
-		go func() {
-			if result := bridge.HandleCardAction(ctx, act); result == nil {
-				poller.HandleAction(ctx, act)
-			}
-		}()
-		return response
+		// Drop redelivered callbacks at the outermost layer, before Bridge or
+		// Poller can act (a form/permission double-submit otherwise happens).
+		if !bridge.DedupCardAction(act) {
+			return map[string]any{}
+		}
+		// Run synchronously so the callback response can carry the updated
+		// card — returning an empty response lets Feishu keep the stale card
+		// and race with our PATCH. Card actions finish quickly (local calls).
+		if result := bridge.HandleCardAction(ctx, act); result != nil {
+			return result
+		}
+		if result := poller.HandleAction(ctx, act); result != nil {
+			return result
+		}
+		return feishu.BuildInteractiveCallbackResponse(act)
 	})
 	go func() {
 		if err := ws.Run(ctx); err != nil && ctx.Err() == nil {
@@ -222,13 +240,16 @@ func run(log *logging.Logger) error {
 			bridge.HandleWebhookMessage(c, ev)
 		},
 		func(c context.Context, a *types.FeishuCardAction) map[string]any {
-			response := feishu.BuildInteractiveCallbackResponse(a)
-			go func() {
-				if result := bridge.HandleCardAction(ctx, a); result == nil {
-					poller.HandleAction(ctx, a)
-				}
-			}()
-			return response
+			if !bridge.DedupCardAction(a) {
+				return map[string]any{}
+			}
+			if result := bridge.HandleCardAction(c, a); result != nil {
+				return result
+			}
+			if result := poller.HandleAction(c, a); result != nil {
+				return result
+			}
+			return feishu.BuildInteractiveCallbackResponse(a)
 		})
 	go func() {
 		if err := hook.Start(ctx); err != nil && ctx.Err() == nil {
@@ -238,6 +259,7 @@ func run(log *logging.Logger) error {
 
 	// Cron + heartbeat.
 	cronSvc := cron.New(cfg, gateway, client, log)
+	cronSvc.SetExpectedDownCheck(sup.IsIdleStopped)
 	cronSvc.Run(ctx)
 	defer cronSvc.Close()
 

@@ -5,6 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +69,48 @@ type Bridge struct {
 	listeners    *utils.Listeners
 	lastText     map[string]string
 	chatSession  map[string]string
+
+	modelMenusMu sync.Mutex
+	modelMenus   map[string]*modelMenuEntry
+
+	// sessionActivity records the last SSE event per session so the watchdog
+	// can tell "opencode is still emitting (retry/step events)" from real
+	// silence — without broadcasting synthetic events to业务 listeners.
+	activityMu      sync.Mutex
+	sessionActivity map[string]time.Time
+
+	signedMu       sync.Mutex
+	signedSessions map[string]bool
+
+	cardDedupMu sync.Mutex
+	cardDedup   map[string]time.Time
+}
+
+// modelMenuEntry tracks a sent model card so navigation patches it in place.
+type modelMenuEntry struct {
+	ID        string
+	MessageID string
+	ChatID    string
+	Key       string
+	Level     int
+	Provider  string
+	Page      int
+	// CardJSON is the most recently published card for this menu. Card button
+	// callbacks return it in the response so Feishu updates atomically.
+	mu       sync.Mutex
+	CardJSON string
+}
+
+func (e *modelMenuEntry) setCard(card string) {
+	e.mu.Lock()
+	e.CardJSON = card
+	e.mu.Unlock()
+}
+
+func (e *modelMenuEntry) getCard() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.CardJSON
 }
 
 func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
@@ -70,18 +118,22 @@ func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
 	b := &Bridge{
 		cfg: cfg, gateway: gateway, client: client, ws: ws, store: store, registry: registry,
 		proc: streaming.NewProcessor(), log: log, botID: botID,
-		commands:     command.New(log),
-		progress:     progress.New(client, log),
-		pending:      pending.New(),
-		replyMode:    replymode.New(cfg),
-		welcome:      welcome.New(cfg),
-		subagents:    subagent.New(gateway),
-		dedup:        map[string]time.Time{},
-		dedupMessage: map[string]time.Time{},
-		cards:        map[string]*feishu.StreamingCard{},
-		listeners:    utils.NewListeners(),
-		lastText:     map[string]string{},
-		chatSession:  map[string]string{},
+		commands:        command.New(log),
+		progress:        progress.New(client, log),
+		pending:         pending.New(),
+		replyMode:       replymode.New(cfg),
+		welcome:         welcome.New(cfg),
+		subagents:       subagent.New(gateway),
+		dedup:           map[string]time.Time{},
+		dedupMessage:    map[string]time.Time{},
+		cards:           map[string]*feishu.StreamingCard{},
+		listeners:       utils.NewListeners(),
+		lastText:        map[string]string{},
+		chatSession:     map[string]string{},
+		modelMenus:      map[string]*modelMenuEntry{},
+		sessionActivity: map[string]time.Time{},
+		signedSessions:  map[string]bool{},
+		cardDedup:       map[string]time.Time{},
 	}
 	b.debounce = debounce.New(time.Duration(cfg.MessageDebounceMs)*time.Millisecond, b.flushDebounced)
 	return b
@@ -92,6 +144,30 @@ func (b *Bridge) SetPoller(p *interactive.Poller) { b.poller = p }
 
 // SetSupervisor attaches the server supervisor so activity delays idle stop.
 func (b *Bridge) SetSupervisor(s *supervisor.Supervisor) { b.sup = s }
+
+// DedupCardAction reports whether a card callback is new (first delivery).
+// Feishu redelivers card callbacks; call this at the outermost handler so a
+// redelivery is dropped before it reaches Bridge or Poller (otherwise a form
+// or permission action would be submitted twice).
+func (b *Bridge) DedupCardAction(action *types.FeishuCardAction) bool {
+	if action.EventID == "" {
+		return true
+	}
+	b.cardDedupMu.Lock()
+	defer b.cardDedupMu.Unlock()
+	if last, ok := b.cardDedup[action.EventID]; ok && time.Since(last) < 5*time.Minute {
+		return false
+	}
+	b.cardDedup[action.EventID] = time.Now()
+	if len(b.cardDedup) > 2000 {
+		for id, t := range b.cardDedup {
+			if time.Since(t) > 5*time.Minute {
+				delete(b.cardDedup, id)
+			}
+		}
+	}
+	return true
+}
 
 // HandleCardAction processes bridge-specific card callbacks (pending prompt
 // choices and sub-agent views). Returns nil when not handled here.
@@ -110,6 +186,17 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 			}
 			return nil
 		}
+		if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+			if reply != "" {
+				b.sendText(action.OpenChatID, reply)
+			}
+			// Return the freshly published card in the callback response so
+			// Feishu redraws atomically (PATCH alone leaves stale UI state).
+			if r := b.menuCardResponse(value["menu"], action.OpenChatID); len(r) > 0 {
+				return r
+			}
+			return nil
+		}
 		reply, handled := b.commands.Handle(&command.Context{
 			Ctx: ctx, ChatID: action.OpenChatID, Text: cmd, Gateway: b.gateway, Log: b.log,
 		})
@@ -120,6 +207,45 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 			_, _ = b.client.SendMessage(ctx, action.OpenChatID, "interactive", feishu.BuildHelpCard())
 		} else if reply != "" {
 			b.sendText(action.OpenChatID, reply)
+		}
+		return nil
+	case "view_subagent":
+		// Show the child session's transcript in a new card, like JS.
+		childID := value["childSessionId"]
+		if childID == "" || action.OpenMessageID == "" {
+			return nil
+		}
+		go b.showSubAgent(ctx, childID, action.OpenMessageID)
+		return nil
+	case "opencode_restart":
+		// The upgrade card's "立即重启 / 稍后" button.
+		choice := value["choice"]
+		version := value["version"]
+		if choice == "later" {
+			_ = b.client.UpdateMessage(ctx, action.OpenMessageID, feishu.BuildUpgradeRestartResultCard("later", version))
+			return nil
+		}
+		go b.restartOpencode(ctx, action.OpenMessageID, version)
+		return nil
+	case "session_connect":
+		// Card button: re-run the encoded command (project list / connect).
+		if cmd := value["command"]; cmd != "" {
+			if _, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+				if r := b.menuCardResponse(value["menu"], action.OpenChatID); len(r) > 0 {
+					return r
+				}
+			}
+		}
+		return nil
+	case "model_menu":
+		// Card button: re-run the encoded command (provider / page / switch)
+		// against the existing menu so navigation patches the card in place.
+		if cmd := value["command"]; cmd != "" {
+			if _, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+				if r := b.menuCardResponse(value["menu"], action.OpenChatID); len(r) > 0 {
+					return r
+				}
+			}
 		}
 		return nil
 	case "pending_prompt":
@@ -135,9 +261,9 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 		}
 		if choice == "interrupt" {
 			if p, ok := b.pending.Take(id); ok {
-				// Abort the running turn, then send the queued prompt.
+				// Abort the running turn, then send the queued prompt with its files.
 				_ = b.gateway.Abort(ctx, value["sessionID"])
-				go b.processMessageWith(ctx, p.Msg, p.Text, nil)
+				go b.processMessageWith(ctx, p.Msg, p.Text, p.Files)
 			}
 			return map[string]any{
 				"toast": map[string]any{"type": "success", "content": "已打断，正在发送…"},
@@ -164,6 +290,14 @@ func (b *Bridge) ForwardSession(ctx context.Context, sessionID string) {
 		return
 	}
 	chatID := strings.SplitN(key, ":", 2)[0]
+	// If the bridge is already streaming a reply into this chat's card, the
+	// observer must not post a second static copy (JS busy/claimed sessions).
+	b.mu.Lock()
+	_, busy := b.cards[chatID]
+	b.mu.Unlock()
+	if busy {
+		return
+	}
 	b.proc.Own(sessionID)
 	var full string
 	var unsub func()
@@ -174,7 +308,11 @@ func (b *Bridge) ForwardSession(ctx context.Context, sessionID string) {
 		}
 		if payload["idle"] == true {
 			if full != "" {
-				b.sendText(chatID, full)
+				// Send as an interactive card with toFeishuMarkdown so the
+				// agent's markdown renders; a plain text message shows raw
+				// "##" and backticks instead.
+				_, _ = b.client.SendMessage(context.Background(), chatID, "interactive",
+					feishu.BuildFinalResponseCard(full))
 			}
 			unsub()
 			b.proc.Unown(sessionID)
@@ -232,7 +370,20 @@ func (b *Bridge) Run(ctx context.Context, events <-chan opencode.Event) error {
 }
 
 func (b *Bridge) onEvent(ev opencode.Event) {
+	b.log.Debug("SSE event type=%s data=%s", ev.Type, string(ev.Data))
+	// Track any SSE activity on a session so the watchdog can distinguish an
+	// upstream 502 retry (which emits retry/step events but no text) from real
+	// silence. Do NOT Emit a synthetic event to listeners — Emit broadcasts to
+	// every listener of the session and would re-trigger a finished turn's
+	// closeTurn (double card.Close panic).
+	payload := ev.Payload()
+	if sid, _ := payload["sessionID"].(string); sid != "" {
+		b.activityMu.Lock()
+		b.sessionActivity[sid] = time.Now()
+		b.activityMu.Unlock()
+	}
 	for _, action := range b.proc.Process(ev) {
+		b.log.Debug("SSE action type=%s session=%s text=%q", action.Type, action.SessionID, action.Text)
 		switch action.Type {
 		case streaming.ActTextDelta:
 			b.mu.Lock()
@@ -250,6 +401,23 @@ func (b *Bridge) onEvent(ev opencode.Event) {
 		case streaming.ActSubtask:
 			b.subagents.Add(action.CallID, action.Text, action.ToolName)
 			b.listeners.Emit(action.SessionID, map[string]any{"subagent": action.Text})
+			// Add a clickable button to the card for the discovered child session.
+			if childID := b.subagents.ChildSessionID(context.Background(), action.CallID); childID != "" {
+				b.mu.Lock()
+				// cards are keyed by chatID; find the chat bound to this session.
+				var chatID string
+				for cid, sid := range b.chatSession {
+					if sid == action.SessionID {
+						chatID = cid
+						break
+					}
+				}
+				c := b.cards[chatID]
+				b.mu.Unlock()
+				if c != nil {
+					c.SetSubtaskButton(childID, action.Text)
+				}
+			}
 		case streaming.ActSessionIdle:
 			b.listeners.Emit(action.SessionID, map[string]any{
 				"idle": true, "state": action.State, "error": action.Error,
@@ -329,12 +497,21 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	if b.poller != nil {
 		b.poller.SetChatID(ev.ChatID)
 	}
-	key := feishuKey(ev)
-
-	if sessionID == "" || files != nil {
-		b.log.Debug("debouncing Lark message id=%s key=%s", ev.MessageID, key)
+	// Debouncing is opt-in (messageDebounceMs > 0). With the default of 0 we
+	// must answer immediately: routing every message through the buffer here
+	// adds a full debounce window to *every* turn, because closeTurn clears
+	// chatSession and the next message always looks like it has no session.
+	if b.cfg.MessageDebounceMs > 0 && (sessionID == "" || files != nil) {
+		// Use a per-chat (per-thread) key so rapid messages actually merge.
+		// feishuKey() includes messageID for group messages and is used for the
+		// session binding — it must stay unique there.
+		debounceKey := ev.ChatID
+		if ev.ChatType == "group" && ev.RootID != "" {
+			debounceKey = ev.ChatID + ":" + ev.RootID
+		}
+		b.log.Debug("debouncing Lark message id=%s key=%s", ev.MessageID, debounceKey)
 		b.progress.Start(ctx, ev.MessageID)
-		b.debounce.Add(key, debounce.Item{Text: text, Files: files, Msg: ev})
+		b.debounce.Add(debounceKey, debounce.Item{Text: text, Files: files, Msg: ev})
 		return
 	}
 	// If this session is already streaming a reply, queue instead of starting a
@@ -343,7 +520,7 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	_, busy := b.cards[ev.ChatID]
 	b.mu.Unlock()
 	if busy {
-		pendingID := b.pending.Add(sessionID, text, ev.ChatID, ev)
+		pendingID := b.pending.Add(sessionID, text, ev.ChatID, files, ev)
 		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive",
 			feishu.BuildPendingPromptCard(pendingID, text, sessionID))
 		return
@@ -351,7 +528,28 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	b.processMessageWith(ctx, ev, text, files)
 }
 
-func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessageEvent, text string, files []map[string]string) error {
+// rootSessions drops child (sub-agent) sessions. opencode reports root
+// sessions with an empty parentID; the string "null" is also accepted because
+// some versions echo the query value back.
+func rootSessions(sessions []opencode.Session) []opencode.Session {
+	out := make([]opencode.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if s.ParentID == "" || s.ParentID == "null" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// processMessageWith is the public entry; the retry flag prevents the 404
+// self-healing path from recursing forever.
+func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessageEvent, text string, files []map[string]string, opCommand ...string) error {
+	return b.processMessageWithRetry(ctx, ev, text, files, false, opCommand...)
+}
+
+// opCommand, when non-empty, runs an opencode-native command (/review etc.)
+// instead of a plain prompt, while reusing the exact same streaming card flow.
+func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMessageEvent, text string, files []map[string]string, retried bool, opCommand ...string) error {
 	if strings.TrimSpace(text) == "" && len(files) == 0 {
 		return nil
 	}
@@ -366,18 +564,32 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		sessionID = mapping.SessionID
 		_ = b.store.Touch(key)
 	} else {
-		// Reuse only a root session for the configured working directory. Using
-		// an arbitrary session from another project leaks unrelated context and
-		// makes commands run in the wrong directory.
+		// Reuse the most recent root session. Prefer our configured directory,
+		// but fall back to every project: opencode is often started from a
+		// different cwd, and a fresh session would hide the existing chat.
 		sessions, err := b.gateway.ListSessions(ctx, "null")
+		if err == nil && len(sessions) == 0 {
+			sessions, err = b.gateway.ListAllSessions(ctx)
+		}
+		if err == nil {
+			sessions = rootSessions(sessions)
+		}
 		if err == nil && len(sessions) > 0 {
-			sessionID = sessions[0].ID
-			b.log.Info("reusing existing opencode session %s", sessionID)
+			// The API does not guarantee a stable order — use the newest.
+			best := 0
+			for i := 1; i < len(sessions); i++ {
+				if sessions[i].Time.Updated > sessions[best].Time.Updated {
+					best = i
+				}
+			}
+			picked := sessions[best]
+			sessionID = picked.ID
+			b.log.Info("reusing existing opencode session %s (updated=%d)", sessionID, picked.Time.Updated)
 			// Mark owned immediately so SessionObserver does not treat this
 			// session as an external TUI session and forward a duplicate reply.
 			b.proc.Own(sessionID)
 			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
-				Agent: sessions[0].Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true})
+				Agent: picked.Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true})
 		} else {
 			s, err := b.gateway.CreateSession(ctx, "Feishu chat "+key)
 			if err != nil {
@@ -396,12 +608,20 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	b.chatSession[ev.ChatID] = sessionID
 	b.mu.Unlock()
 
+	// Lark context signature: full context on the first message of a session,
+	// a lightweight "[Lark] from: <name>" tag afterwards. This lets the model
+	// tell who is speaking in group chats.
+	if b.cfg.LarkSignature {
+		text += "\n" + b.larkTag(sessionID, ev)
+	}
+
 	concise := b.replyMode.Get(ev.ChatID)
 	card := b.newCard(ev.ChatID, concise)
 	b.progress.Start(ctx, ev.MessageID)
 
 	b.proc.Own(sessionID)
 	var fullText string
+	var lastUsage string
 	var unsub func()
 	var once sync.Once
 	var watchdog *time.Timer
@@ -420,7 +640,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 					final = "❌ 本轮失败：" + errText
 				}
 			case "interrupted":
-				status = "⚠️ 已中断"
+				status = "⚠️ 已中断（被新消息打断或服务重启）"
 				if final == "" {
 					final = "⚠️ 本轮已中断"
 				}
@@ -431,11 +651,17 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 			}
 			b.progress.Stop(context.Background(), ev.MessageID)
 			_ = media.SendOutbound(context.Background(), b.cfg, b.client, ev.ChatID, media.ExtractPaths(fullText))
+			if lastUsage != "" {
+				status += " · " + lastUsage
+			}
 			card.Close(final, status)
 			b.mu.Lock()
 			delete(b.cards, ev.ChatID)
 			delete(b.lastText, sessionID)
-			delete(b.chatSession, ev.ChatID)
+			// Keep the chat→session binding cached. chatSession is not a
+			// "currently streaming" flag (cards[] is), it is the resolved session
+			// for this chat. Clearing it makes the next message look sessionless
+			// and re-enters the debounce path.
 			b.mu.Unlock()
 			if b.registry != nil {
 				b.registry.Unregister(ev.ChatID)
@@ -443,7 +669,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 			unsub()
 			b.proc.Unown(sessionID)
 			for _, item := range b.pending.Drain(sessionID) {
-				go b.processMessageWith(context.Background(), item.Msg, item.Text, nil)
+				go b.processMessageWith(context.Background(), item.Msg, item.Text, item.Files)
 			}
 		})
 	}
@@ -451,7 +677,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	unsub = b.listeners.Add(sessionID, func(payload map[string]any) {
 		// Any activity resets the turn-end watchdog (JS IDLE_CLOSE_MS = 120s).
 		if watchdog != nil {
-			watchdog.Reset(5 * time.Minute)
+			watchdog.Reset(120 * time.Second)
 		}
 		if payload["text"] != nil {
 			fullText = payload["text"].(string)
@@ -464,7 +690,8 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 			return
 		}
 		if payload["usage"] != nil {
-			card.SetStatus("⏳ 运行中… · " + fmt.Sprint(payload["usage"]))
+			lastUsage = fmt.Sprint(payload["usage"])
+			card.SetStatus("⏳ 运行中… · " + lastUsage)
 			return
 		}
 		if payload["subagent"] != nil {
@@ -481,7 +708,16 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		}
 	})
 
-	watchdog = time.AfterFunc(5*time.Minute, func() {
+	watchdog = time.AfterFunc(120*time.Second, func() {
+		// If opencode is still emitting events (e.g. upstream 502 retries),
+		// the turn is alive — re-arm instead of falsely marking interrupted.
+		b.activityMu.Lock()
+		last := b.sessionActivity[sessionID]
+		b.activityMu.Unlock()
+		if time.Since(last) < 2*time.Minute {
+			watchdog.Reset(120 * time.Second)
+			return
+		}
 		b.log.Warn("turn watchdog fired for session %s — closing card as interrupted", sessionID)
 		closeTurn("interrupted", "")
 	})
@@ -490,18 +726,23 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		b.sup.Touch()
 	}
 	b.log.Info("sending Lark message %s to opencode session %s", ev.MessageID, sessionID)
-	err = b.gateway.SendPrompt(ctx, sessionID, text, files)
+	if len(opCommand) > 0 && opCommand[0] != "" {
+		err = b.gateway.SendCommand(ctx, sessionID, opCommand[0], strings.TrimSpace(strings.TrimPrefix(text, "/"+opCommand[0])))
+	} else {
+		err = b.gateway.SendPrompt(ctx, sessionID, text, files)
+	}
 	if err != nil {
 		b.log.Error("send prompt: %v", err)
 		if watchdog != nil {
 			watchdog.Stop()
 		}
-		// 404 self-healing: drop mapping and retry once.
-		if strings.Contains(err.Error(), "404") {
+		// 404 self-healing: drop mapping and retry at most once, preserving
+		// the opencode-native command (otherwise it degrades to plain text).
+		if strings.Contains(err.Error(), "404") && !retried {
 			_ = b.store.Delete(key)
 			unsub()
 			b.proc.Unown(sessionID)
-			return b.processMessageWith(ctx, ev, text, files)
+			return b.processMessageWithRetry(ctx, ev, text, files, true, opCommand...)
 		}
 		b.progress.Stop(context.Background(), ev.MessageID)
 		card.Close("❌ 发送失败："+err.Error(), "❌ 失败")
@@ -541,6 +782,29 @@ func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent
 		}
 		return
 	}
+	if reply, handled := b.runExtendedCommand(ctx, ev.ChatID, feishuKey(ev), ev.MessageID, "", text); handled {
+		if reply != "" {
+			b.sendText(ev.ChatID, reply)
+		}
+		return
+	}
+	// Unknown to the bridge: maybe it is one of opencode's own commands
+	// (/review, /explain, …). Run it in the bound session with the same
+	// streaming card a normal prompt gets.
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) > 0 && strings.HasPrefix(fields[0], "/") && !b.commands.Has(fields[0]) {
+		if cmds, err := b.gateway.Commands(ctx); err == nil {
+			name := strings.TrimLeft(fields[0], "/")
+			for _, c := range cmds {
+				if strings.EqualFold(c.Name, name) {
+					b.log.Info("running opencode command /%s in session %s", c.Name, sessionID)
+					go b.processMessageWith(ctx, ev, text, nil, c.Name)
+					return
+				}
+			}
+		}
+	}
+
 	reply, handled := b.commands.Handle(&command.Context{
 		Ctx: ctx, ChatID: ev.ChatID, SessionID: sessionID, Text: text, Gateway: b.gateway, Log: b.log,
 	})
@@ -595,6 +859,240 @@ func (b *Bridge) createAndBindSession(ctx context.Context, key, chatID string) s
 	return "已新建并连接会话：" + s.ID
 }
 
+// runExtendedCommand implements commands that need bridge-owned dependencies
+// (session store, gateway directory, supervisor). The simple commands remain
+// in internal/command. Returns (reply, handled).
+func (b *Bridge) runExtendedCommand(ctx context.Context, chatID, key, messageID, menuID, text string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 0 {
+		return "", false
+	}
+	switch fields[0] {
+	case "/connect", "/bind":
+		return b.cmdConnect(ctx, chatID, key, fields[1:])
+	case "/项目", "/project":
+		return b.cmdProject(ctx, chatID, key, fields[1:])
+	case "/自动关闭", "/autostop", "/定时关闭":
+		return b.cmdIdleStop(fields[1:])
+	case "/更新", "/update":
+		return b.cmdUpdate(ctx, chatID, messageID, menuID, fields[1:])
+	case "/模式", "/mode":
+		return b.cmdMode(ctx, chatID, fields[1:])
+	case "/模型", "/model":
+		return b.cmdModelMenu(ctx, chatID, key, messageID, menuID, fields[1:])
+	case "/思考", "/thinking":
+		return b.cmdThinking(ctx, chatID, key, messageID, menuID, fields[1:])
+	case "/sessions":
+		return b.cmdSessions(ctx, chatID, messageID, menuID, fields[1:])
+	}
+	return "", false
+}
+
+func recentRootSessions(sessions []opencode.Session) []opencode.Session {
+	out := rootSessions(sessions)
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Time.Updated > out[j].Time.Updated
+	})
+	return out
+}
+
+func (b *Bridge) cmdConnect(ctx context.Context, chatID, key string, args []string) (string, bool) {
+	if len(args) == 0 {
+		sessions, err := b.gateway.ListAllSessions(ctx)
+		if err != nil {
+			return "读取会话失败: " + err.Error(), true
+		}
+		sessions = recentRootSessions(sessions)
+		if len(sessions) == 0 {
+			return "没有可连接的会话", true
+		}
+		if len(sessions) > 20 {
+			sessions = sessions[:20]
+		}
+		var out strings.Builder
+		out.WriteString("可连接的会话（发送 /connect <会话ID> 连接）:\n")
+		for _, s := range sessions {
+			project := ""
+			if s.Location.Directory != "" {
+				project = " [" + filepath.Base(s.Location.Directory) + "]"
+			}
+			fmt.Fprintf(&out, "- %s%s · %s\n", s.ID, project, s.Title)
+		}
+		return out.String(), true
+	}
+	id := strings.TrimSpace(args[0])
+	s, err := b.gateway.GetSession(ctx, id)
+	if err != nil {
+		return "读取会话失败: " + err.Error(), true
+	}
+	if s == nil {
+		return "会话不存在: " + id, true
+	}
+	now := time.Now().UnixMilli()
+	if err := b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: s.ID, Agent: s.Agent,
+		CreatedAt: now, LastActive: now, IsBound: true}); err != nil {
+		return "连接会话失败: " + err.Error(), true
+	}
+	b.mu.Lock()
+	b.chatSession[chatID] = s.ID
+	b.mu.Unlock()
+	b.proc.Own(s.ID)
+	return "已连接会话: " + s.ID, true
+}
+
+func (b *Bridge) cmdProject(ctx context.Context, chatID, key string, args []string) (string, bool) {
+	if len(args) == 0 {
+		sessions, err := b.gateway.ListAllSessions(ctx)
+		if err != nil {
+			return "读取项目失败: " + err.Error(), true
+		}
+		dirs := map[string]bool{b.gateway.Directory(): true}
+		for _, s := range sessions {
+			if s.Location.Directory != "" {
+				dirs[s.Location.Directory] = true
+			}
+		}
+		var out strings.Builder
+		fmt.Fprintf(&out, "当前项目目录: %s\n可用项目（发送 /项目 <路径> 切换）:\n", b.gateway.Directory())
+		for d := range dirs {
+			out.WriteString("- " + d + "\n")
+		}
+		return out.String(), true
+	}
+	dir := strings.TrimSpace(strings.Join(args, " "))
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return "目录不存在: " + dir, true
+	}
+	b.gateway.SetDirectory(dir)
+	b.mu.Lock()
+	delete(b.chatSession, chatID)
+	b.mu.Unlock()
+	_ = b.store.Delete(key)
+	return "已切换项目目录: " + dir + "\n下一条消息将连接该项目的会话。", true
+}
+
+func (b *Bridge) cmdIdleStop(args []string) (string, bool) {
+	if b.sup == nil {
+		return "这个命令不可用：桥没有管理 opencode 进程", true
+	}
+	if len(args) == 0 {
+		return fmt.Sprintf("当前设置：空闲 %d 分钟后自动关闭（0=不关闭）\n用法: /自动关闭 <分钟>，或 /自动关闭 0 关闭，/自动关闭 now 立即停止",
+			b.sup.IdleTimeoutMinutes()), true
+	}
+	switch strings.ToLower(args[0]) {
+	case "0", "off", "never", "关闭", "不关闭":
+		b.sup.SetIdleTimeout(0)
+		return "已关闭空闲自动关闭", true
+	case "now", "stop", "立即", "马上":
+		b.sup.Stop()
+		return "opencode 已停止（下一条消息会重新启动）", true
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 0 {
+		return "用法: /自动关闭 <分钟> 或 0", true
+	}
+	b.sup.SetIdleTimeout(n)
+	return fmt.Sprintf("已设置空闲 %d 分钟后自动关闭", n), true
+}
+
+func (b *Bridge) cmdUpdate(ctx context.Context, chatID, messageID, menuID string, args []string) (string, bool) {
+	entry := b.menuForAction(menuID, chatID)
+	id := menuID
+	if entry != nil {
+		chatID = entry.ChatID
+	} else {
+		id = newMenuID("upgrade")
+	}
+
+	// Publish the progress card immediately, then patch it in place so the
+	// user sees activity during the ~1 minute download.
+	b.publishModelMenu(ctx, chatID, messageID, entry, id,
+		feishu.BuildUpgradeProgressCard("⏳ 正在准备更新 opencode…"), 5, "", 1, chatID)
+
+	binary := ""
+	if b.cfg.Opencode != nil && b.cfg.Opencode.Server != nil {
+		binary = b.cfg.Opencode.Server.Command
+	}
+	if binary == "" {
+		binary = "opencode"
+	}
+	cmdArgs := []string{"upgrade"}
+	if len(args) > 0 {
+		cmdArgs = append(cmdArgs, args[0])
+	}
+	target := ""
+	if len(args) > 0 {
+		target = args[0]
+	}
+
+	// Run in the background — the Feishu callback must return within 3s.
+	go func() {
+		cmdCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		started := time.Now()
+		out, err := exec.CommandContext(cmdCtx, binary, cmdArgs...).CombinedOutput()
+		result := strings.TrimSpace(string(out))
+		b.modelMenusMu.Lock()
+		cur := b.modelMenus[id]
+		b.modelMenusMu.Unlock()
+		patch := func(card string) {
+			b.publishModelMenu(context.Background(), chatID, messageID, cur, id, card, 5, "", 1, chatID)
+		}
+		if err != nil {
+			if result == "" {
+				result = err.Error()
+			}
+			patch(feishu.BuildUpgradeFailedCard("更新失败：" + result))
+			return
+		}
+		if strings.Contains(strings.ToLower(result), "skipped") || strings.Contains(strings.ToLower(result), "already installed") {
+			patch(feishu.BuildUpgradeNoopCard(target))
+			return
+		}
+		version := target
+		if version == "" {
+			if m := regexp.MustCompile(`v?\d+\.\d+\.\d+`).FindAllString(result, -1); len(m) > 0 {
+				version = m[len(m)-1]
+			}
+		}
+		if version == "" {
+			version = "最新版本"
+		}
+		// Stop the old server so the restart button starts the new binary.
+		if b.sup != nil {
+			b.sup.Stop()
+		}
+		patch(feishu.BuildUpgradeRestartCard(version, int(time.Since(started).Seconds())))
+	}()
+	return "", true
+}
+
+func (b *Bridge) cmdMode(ctx context.Context, chatID string, args []string) (string, bool) {
+	if len(args) == 0 {
+		agents, err := b.gateway.ListAgents(ctx)
+		if err != nil {
+			return "读取模式失败: " + err.Error(), true
+		}
+		var out strings.Builder
+		out.WriteString("可用模式（发送 /模式 <名称> 切换）:\n")
+		for _, a := range agents {
+			fmt.Fprintf(&out, "- %s %s\n", a.Name, a.Description)
+		}
+		return out.String(), true
+	}
+	b.mu.Lock()
+	sid := b.chatSession[chatID]
+	b.mu.Unlock()
+	if sid == "" {
+		return "当前没有会话", true
+	}
+	if err := b.gateway.SwitchAgent(ctx, sid, args[0]); err != nil {
+		return "切换模式失败: " + err.Error(), true
+	}
+	return "已切换模式: " + args[0], true
+}
+
 func feishuKey(ev *types.FeishuMessageEvent) string {
 	if ev.ChatType == "group" && ev.RootID != "" {
 		return ev.ChatID + ":" + ev.RootID
@@ -603,4 +1101,413 @@ func feishuKey(ev *types.FeishuMessageEvent) string {
 		return ev.ChatID + ":" + ev.MessageID
 	}
 	return ev.ChatID
+}
+
+// ---------------------------------------------------------------------------
+// Model menu — two-level self-updating card, ported from command-handler.ts.
+// ---------------------------------------------------------------------------
+
+// menuForAction resolves a card only when a button on THAT card was clicked
+// (menuID comes from the card value). A typed command — or a button on the
+// generic help card — has no menuID and must start a brand-new card. This is
+// what keeps /模型, /思考, /sessions cards from overwriting each other.
+func (b *Bridge) menuForAction(menuID, chatID string) *modelMenuEntry {
+	if menuID == "" || menuID == "help" {
+		return nil
+	}
+	b.modelMenusMu.Lock()
+	defer b.modelMenusMu.Unlock()
+	return b.modelMenus[menuID]
+}
+
+func newMenuID(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+}
+
+// menuCardResponse returns the latest card for a menu so a card button
+// callback can carry it in the response and redraw the card atomically.
+func (b *Bridge) menuCardResponse(menuID, chatID string) map[string]any {
+	entry := b.menuForAction(menuID, chatID)
+	if entry == nil {
+		return nil
+	}
+	card := entry.getCard()
+	if card == "" {
+		return nil
+	}
+	return feishu.CardCallbackResponse(card)
+}
+
+func (b *Bridge) publishModelMenu(ctx context.Context, chatID, replyTo string, entry *modelMenuEntry,
+	menuID, card string, level int, provider string, page int, key string) {
+	if entry != nil {
+		entry.setCard(card)
+		entry.Level, entry.Provider, entry.Page = level, provider, page
+		err := b.client.UpdateMessage(ctx, entry.MessageID, card)
+		b.log.Debug("menu card PATCH id=%s menu=%s level=%d err=%v", entry.MessageID, menuID, level, err)
+		return // never create a duplicate card if a PATCH fails
+	}
+	b.log.Debug("menu card NEW replyTo=%s menu=%s level=%d", replyTo, menuID, level)
+	var id string
+	var err error
+	if replyTo != "" {
+		id, err = b.client.ReplyMessage(ctx, replyTo, "interactive", card)
+	} else {
+		id, err = b.client.SendMessage(ctx, chatID, "interactive", card)
+	}
+	if err != nil {
+		b.log.Warn("reply model menu: %v", err)
+		return
+	}
+	entry = &modelMenuEntry{ID: menuID, MessageID: id, ChatID: chatID, Key: key,
+		Level: level, Provider: provider, Page: page, CardJSON: card}
+	b.modelMenusMu.Lock()
+	b.modelMenus[menuID] = entry
+	b.modelMenusMu.Unlock()
+}
+
+func modelOptions(models []opencode.Model) []feishu.ModelOption {
+	out := make([]feishu.ModelOption, 0, len(models))
+	for _, m := range models {
+		if m.Enabled != nil && !*m.Enabled {
+			continue
+		}
+		out = append(out, feishu.ModelOption{
+			ProviderID: m.ProviderID, ID: m.ID, Name: m.Name,
+			Free: strings.Contains(strings.ToLower(m.ID), "free"),
+		})
+	}
+	return out
+}
+
+func (b *Bridge) modelSession(ctx context.Context, key, chatID string) (string, error) {
+	if m, err := b.store.Get(key); err == nil && m != nil && m.SessionID != "" {
+		return m.SessionID, nil
+	}
+	s, err := b.gateway.CreateSession(ctx, "Feishu chat "+key)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UnixMilli()
+	_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: s.ID, Agent: s.Agent,
+		CreatedAt: now, LastActive: now, IsBound: true})
+	b.mu.Lock()
+	b.chatSession[chatID] = s.ID
+	b.mu.Unlock()
+	b.proc.Own(s.ID)
+	return s.ID, nil
+}
+
+func (b *Bridge) cmdModelMenu(ctx context.Context, chatID, key, messageID, menuID string, args []string) (string, bool) {
+	entry := b.menuForAction(menuID, chatID)
+	if entry != nil {
+		key, chatID = entry.Key, entry.ChatID
+		menuID = entry.ID
+	} else {
+		menuID = newMenuID("model")
+	}
+
+	arg := strings.TrimSpace(strings.Join(args, " "))
+
+	// provider|id — switch the model on the current session.
+	if sep := strings.Index(arg, "|"); sep > 0 {
+		providerID, modelID := arg[:sep], arg[sep+1:]
+		sid, err := b.modelSession(ctx, key, chatID)
+		if err != nil {
+			return "切换模型失败: " + err.Error(), true
+		}
+		if err := b.gateway.SwitchModel(ctx, sid, modelID, providerID, ""); err != nil {
+			return "切换模型失败: " + err.Error(), true
+		}
+		current := providerID + "/" + modelID
+		name := modelID
+		if models, err := b.gateway.ListModels(ctx); err == nil {
+			for _, m := range models {
+				if m.ProviderID == providerID && m.ID == modelID && m.Name != "" {
+					name = m.Name
+				}
+			}
+		}
+		notice := "✅ 已切换到 " + current
+		if entry != nil {
+			b.publishModelMenu(ctx, chatID, messageID, entry, menuID,
+				feishu.BuildModelSelectedCard(notice, current, name, menuID), 3, "", 1, key)
+			return "", true
+		}
+		return notice, true
+	}
+
+	models, err := b.gateway.ListModels(ctx)
+	if err != nil {
+		return "获取模型列表失败: " + err.Error(), true
+	}
+	opts := modelOptions(models)
+
+	current, currentName, currentProvider := "", "", ""
+	if m, err := b.store.Get(key); err == nil && m != nil && m.SessionID != "" {
+		if s, err := b.gateway.GetSession(ctx, m.SessionID); err == nil && s != nil && s.Model.ID != "" {
+			current = s.Model.ProviderID + "/" + s.Model.ID
+			currentProvider = s.Model.ProviderID
+		}
+	}
+	for _, m := range models {
+		if current != "" && m.ProviderID+"/"+m.ID == current {
+			currentName = m.Name
+		}
+	}
+
+	providers := []string{}
+	seen := map[string]bool{}
+	for _, m := range opts {
+		if !seen[m.ProviderID] {
+			seen[m.ProviderID] = true
+			providers = append(providers, m.ProviderID)
+		}
+	}
+	sort.Strings(providers)
+
+	fields := strings.Fields(arg)
+	if len(fields) == 0 {
+		card := feishu.BuildModelProviderCard(providers, opts, currentProvider, currentName, menuID, "")
+		b.publishModelMenu(ctx, chatID, messageID, entry, menuID, card, 1, "", 1, key)
+		return "", true
+	}
+
+	provider := fields[0]
+	page := 1
+	if len(fields) > 1 {
+		if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+			page = n
+		}
+	}
+	isProvider := seen[provider]
+	candidates := []feishu.ModelOption{}
+	for _, m := range opts {
+		if isProvider {
+			if m.ProviderID == provider {
+				candidates = append(candidates, m)
+			}
+		} else if strings.Contains(strings.ToLower(m.ID), strings.ToLower(provider)) ||
+			strings.Contains(strings.ToLower(m.Name), strings.ToLower(provider)) {
+			candidates = append(candidates, m)
+		}
+	}
+	if len(candidates) == 0 {
+		return "没有匹配「" + provider + "」的模型", true
+	}
+	// Free models first, stable within each group (JS does the same).
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].Free && !candidates[j].Free
+	})
+	const perPage = 12
+	pages := (len(candidates) + perPage - 1) / perPage
+	if page > pages {
+		page = pages
+	}
+	start := (page - 1) * perPage
+	end := start + perPage
+	if end > len(candidates) {
+		end = len(candidates)
+	}
+	title := "provider：" + provider
+	if !isProvider {
+		title = "搜索「" + provider + "」"
+	}
+	cardProvider := ""
+	if isProvider {
+		cardProvider = provider
+	}
+	card := feishu.BuildModelCard(candidates[start:end], title, len(candidates), page, pages,
+		cardProvider, current, menuID, "")
+	b.publishModelMenu(ctx, chatID, messageID, entry, menuID, card, 2, provider, page, key)
+	return "", true
+}
+
+// cmdThinking mirrors command-handler.ts handleThinking: switch the reasoning
+// variant of the current session's model and publish a level-picker card.
+func (b *Bridge) cmdThinking(ctx context.Context, chatID, key, messageID, menuID string, args []string) (string, bool) {
+	entry := b.menuForAction(menuID, chatID)
+	if entry != nil {
+		key, chatID, menuID = entry.Key, entry.ChatID, entry.ID
+	} else {
+		menuID = newMenuID("thinking")
+	}
+
+	m, err := b.store.Get(key)
+	if err != nil || m == nil || m.SessionID == "" {
+		return "当前会话还没有模型，先发一条消息或用 /模型 选一个。", true
+	}
+	session, err := b.gateway.GetSession(ctx, m.SessionID)
+	if err != nil || session == nil || session.Model.ID == "" {
+		return "当前会话还没有模型，先发一条消息或用 /模型 选一个。", true
+	}
+	model := session.Model
+
+	models, _ := b.gateway.ListModels(ctx)
+	variants := []string{}
+	for _, mm := range models {
+		if mm.ProviderID == model.ProviderID && mm.ID == model.ID {
+			for _, v := range mm.Variants {
+				if v.ID != "" {
+					variants = append(variants, v.ID)
+				}
+			}
+			break
+		}
+	}
+	current := model.Variant
+	if current == "" {
+		current = "default"
+	}
+	b.log.Debug("cmdThinking: session=%s model=%s/%s variant=%q args=%v", m.SessionID, model.ProviderID, model.ID, current, args)
+
+	notice := ""
+	target := strings.TrimSpace(strings.Join(args, " "))
+	if target != "" {
+		if target != "default" {
+			ok := false
+			for _, v := range variants {
+				if v == target {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return "未知思考级别：" + target, true
+			}
+		}
+		if err := b.gateway.SwitchModel(ctx, m.SessionID, model.ID, model.ProviderID, target); err != nil {
+			return "切换思考级别失败: " + err.Error(), true
+		}
+		current = target
+		notice = "✅ 思考级别已切到 " + target
+	}
+
+	card := feishu.BuildThinkingCard(variants, current, menuID, notice)
+	b.publishModelMenu(ctx, chatID, messageID, entry, menuID, card, 4, "", 1, key)
+	return "", true
+}
+
+func (b *Bridge) showSubAgent(ctx context.Context, childID, messageID string) {
+	msgs, err := b.subagents.GetChildMessages(ctx, childID, 50)
+	if err != nil {
+		b.log.Warn("view_subagent: %v", err)
+		return
+	}
+	icons := map[string]string{"user": "👤", "assistant": "🤖", "tool": "🛠"}
+	var out strings.Builder
+	if len(msgs) == 0 {
+		out.WriteString("暂无对话内容")
+	}
+	for _, m := range msgs {
+		icon := icons[m.Role]
+		if icon == "" {
+			icon = "❓"
+		}
+		role := m.Role
+		if role != "" {
+			role = strings.ToUpper(role[:1]) + role[1:]
+		}
+		fmt.Fprintf(&out, "%s **%s**\n%s\n", icon, role, m.Text)
+		if len(m.ToolCalls) > 0 {
+			fmt.Fprintf(&out, "  _工具调用: %s_\n", strings.Join(m.ToolCalls, ", "))
+		}
+		out.WriteString("\n")
+	}
+	content := out.String()
+	if len([]rune(content)) > 4000 {
+		content = string([]rune(content)[:4000]) + "\n\n...(内容过长，已截断)"
+	}
+	_, _ = b.client.ReplyMessage(ctx, messageID, "interactive", feishu.BuildSubAgentCard("子任务进展", content))
+}
+
+func (b *Bridge) restartOpencode(ctx context.Context, messageID, version string) {
+	outcome := "failed"
+	if b.sup != nil {
+		if b.sup.IsRunning(ctx) || b.sup.EnsureRunning(ctx) {
+			outcome = "now"
+		}
+	}
+	_ = b.client.UpdateMessage(ctx, messageID, feishu.BuildUpgradeRestartResultCard(outcome, version))
+}
+
+// larkTag returns the context signature for a message. The first message in a
+// session gets the full Lark context, later ones a lightweight sender tag.
+func (b *Bridge) larkTag(sessionID string, ev *types.FeishuMessageEvent) string {
+	name := ev.Sender.SenderID.OpenID
+	for _, m := range ev.Mentions {
+		if m.Name != "" && m.ID.OpenID == ev.Sender.SenderID.OpenID {
+			name = m.Name
+			break
+		}
+	}
+	b.signedMu.Lock()
+	if b.signedSessions == nil {
+		b.signedSessions = map[string]bool{}
+	}
+	first := !b.signedSessions[sessionID]
+	if first {
+		if len(b.signedSessions) > 1000 {
+			b.signedSessions = map[string]bool{}
+		}
+		b.signedSessions[sessionID] = true
+	}
+	b.signedMu.Unlock()
+
+	if first {
+		return fmt.Sprintf("[Lark context]\nChat: %s\nSender: %s (%s)\nSave files → %s (auto-sent to user)",
+			ev.ChatID, name, ev.Sender.SenderID.OpenID, media.AttachmentsDir(b.cfg))
+	}
+	return "[Lark] from: " + name
+}
+
+// cmdSessions publishes a two-level session picker card: projects → sessions.
+func (b *Bridge) cmdSessions(ctx context.Context, chatID, messageID, menuID string, args []string) (string, bool) {
+	entry := b.menuForAction(menuID, chatID)
+	id := menuID
+	if entry != nil {
+		chatID = entry.ChatID
+	} else {
+		id = newMenuID("sessions")
+	}
+
+	sessions, err := b.gateway.ListAllSessions(ctx)
+	if err != nil {
+		return "读取会话失败: " + err.Error(), true
+	}
+	sessions = recentRootSessions(sessions)
+
+	if len(args) > 0 && args[0] != "" {
+		// Level 2: sessions in the chosen directory.
+		dir := strings.Join(args, " ")
+		opts := []feishu.SessionOption{}
+		for _, s := range sessions {
+			if s.Location.Directory == dir {
+				opts = append(opts, feishu.SessionOption{ID: s.ID, Title: s.Title,
+					Directory: s.Location.Directory, Updated: s.Time.Updated})
+			}
+		}
+		b.log.Debug("cmdSessions level2: dir=%q matched=%d total=%d", dir, len(opts), len(sessions))
+		card := feishu.BuildSessionsCard(opts, id, dir)
+		b.publishModelMenu(ctx, chatID, messageID, entry, id, card, 6, dir, 1, chatID)
+		return "", true
+	}
+
+	// Level 1: projects grouped by directory.
+	dirs := []string{}
+	counts := map[string]int{}
+	for _, s := range sessions {
+		d := s.Location.Directory
+		if d == "" {
+			d = "（未知项目）"
+		}
+		if _, ok := counts[d]; !ok {
+			dirs = append(dirs, d)
+		}
+		counts[d]++
+	}
+	sort.Strings(dirs)
+	card := feishu.BuildProjectsCard(dirs, counts, id)
+	b.publishModelMenu(ctx, chatID, messageID, entry, id, card, 6, "", 1, chatID)
+	return "", true
 }

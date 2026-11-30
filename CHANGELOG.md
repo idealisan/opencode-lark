@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.6.9 (2026-11-30)
+
+### Fixed
+- **WebSocket 握手**：连接建立后立即发 ping 帧（官方 SDK 行为），修复此前最长 120 秒收不到任何飞书消息的问题。
+- **卡片回调**：同步处理并把更新后的卡片放进回调响应原子返回，修复按钮点击后卡片状态错乱/看起来没反应；对 event_id 去重，避免飞书重发导致表单/权限重复提交。
+- **命令交互**：`/模型`、`/思考`、`/sessions` 改为 JS 式两级/自更新卡片；补齐 `/connect`、`/项目`、`/更新`、`/自动关闭`、`/模式` 与 opencode 原生命令；修复帮助卡按钮命令错误。
+- **卡片生命周期**：`StreamingCard.Close` 加 `sync.Once`，消除双 listener 共用卡片时的 `close of closed channel` 崩溃。
+- **watchdog**：改为 120s + 依据 SSE 活动（含 502 重试事件）重置，避免上游重试时把仍在进行的任务误判为"已中断"。
+- **消息外观**：markdown 转换按行状态机重写，支持 `~~~` 代码块、表格、带空格分割线、三种复选框、图片空 alt；外部 session 回复改用卡片而非纯文本，markdown 不再裸显。
+- **tokens 统计**：按 JS `formatTokens` 做 k/M/B 单位换算，结束卡片保留 usage 行。
+- **cron/心跳**：支持 `every Nm/Nh`、`daily HH:MM`；任务用独立 `cron:<name>` 会话并发到指定 chat；服务被空闲停掉时心跳不再误报。
+- **消息防抖默认关闭**，消除每条消息固定 10 秒延迟；Typing reaction 竞态、表单/权限卡发错聊天、404 自愈无限重试等一并修复。
+
 ## 0.6.0 (2026-11-30)
 
 ### Added

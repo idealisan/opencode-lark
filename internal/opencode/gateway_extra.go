@@ -22,6 +22,17 @@ func (g *Gateway) Children(ctx context.Context, parentID string) ([]Session, err
 	return out, nil
 }
 
+// SendCommand runs one of opencode's own commands (e.g. /review) in a session.
+func (g *Gateway) SendCommand(ctx context.Context, sessionID, command, arguments string) error {
+	body := map[string]any{"command": command}
+	if arguments != "" {
+		body["arguments"] = arguments
+	}
+	_, err := g.request(ctx, http.MethodPost,
+		"/api/session/"+url.PathEscape(sessionID)+"/command", nil, body)
+	return err
+}
+
 func (g *Gateway) SwitchAgent(ctx context.Context, sessionID, agent string) error {
 	_, err := g.request(ctx, http.MethodPost, "/api/session/"+url.PathEscape(sessionID)+"/agent", nil,
 		map[string]string{"agent": agent})
@@ -52,7 +63,7 @@ type PermissionRequest struct {
 
 func (g *Gateway) ListPermissions(ctx context.Context) ([]PermissionRequest, error) {
 	q := url.Values{}
-	q.Set("location[directory]", g.directory)
+	q.Set("location[directory]", g.dir())
 	raw, err := g.request(ctx, http.MethodGet, "/api/permission/request", q, nil)
 	if err != nil {
 		return nil, err
@@ -81,7 +92,7 @@ type QuestionRequest struct {
 
 func (g *Gateway) ListQuestions(ctx context.Context) ([]QuestionRequest, error) {
 	q := url.Values{}
-	q.Set("location[directory]", g.directory)
+	q.Set("location[directory]", g.dir())
 	raw, err := g.request(ctx, http.MethodGet, "/api/question/request", q, nil)
 	if err != nil {
 		if ae, ok := err.(*apiError); ok && ae.Status == http.StatusNotFound {
@@ -128,7 +139,7 @@ type FormInfo struct {
 
 func (g *Gateway) ListForms(ctx context.Context) ([]FormInfo, error) {
 	q := url.Values{}
-	q.Set("location[directory]", g.directory)
+	q.Set("location[directory]", g.dir())
 	raw, err := g.request(ctx, http.MethodGet, "/api/form", q, nil)
 	if err != nil {
 		return nil, err
@@ -170,7 +181,7 @@ type CommandRef struct {
 
 func (g *Gateway) Commands(ctx context.Context) ([]CommandRef, error) {
 	q := url.Values{}
-	q.Set("location[directory]", g.directory)
+	q.Set("location[directory]", g.dir())
 	raw, err := g.request(ctx, http.MethodGet, "/api/command", q, nil)
 	if err != nil {
 		return nil, err
@@ -189,7 +200,7 @@ type AgentInfo struct {
 
 func (g *Gateway) ListAgents(ctx context.Context) ([]AgentInfo, error) {
 	q := url.Values{}
-	q.Set("location[directory]", g.directory)
+	q.Set("location[directory]", g.dir())
 	raw, err := g.request(ctx, http.MethodGet, "/api/agent", q, nil)
 	if err != nil {
 		return nil, err

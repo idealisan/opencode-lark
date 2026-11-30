@@ -164,6 +164,10 @@ func (w *WSClient) buildDispatcher() {
 		if err := json.Unmarshal(raw, &body); err != nil {
 			return response, err
 		}
+		// Carry the event id so the bridge can dedup Feishu redeliveries.
+		if event.EventV2Base != nil && event.EventV2Base.Header != nil {
+			body["event_id"] = event.EventV2Base.Header.EventID
+		}
 		result := w.cardHandler(body)
 		if len(result) == 0 {
 			return response, nil
@@ -320,7 +324,21 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	}()
 	defer close(done)
 
+	// The Feishu gateway starts pushing events only after a ping handshake.
+	// The official SDK sends one immediately on connect; our hand-rolled
+	// transport must do the same or the socket stays open but silent.
+	if err := w.writeBinary(conn, w.pingFrame()); err != nil {
+		return err
+	}
+	w.client.debug("Feishu websocket initial ping sent")
+
 	for {
+		// Refresh the read deadline on every iteration so a half-open socket
+		// is detected instead of hanging forever (SDK uses 2*interval + 5s).
+		w.mu.Lock()
+		readTimeout := 2*w.pingEvery + 5*time.Second
+		w.mu.Unlock()
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return err
@@ -351,19 +369,31 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			continue
 		}
 		var result map[string]any
-		if typ == "card" {
+		switch typ {
+		case "card":
 			result = w.handleCard(payload)
-		}
-		if complete {
-			w.ack(conn, &frame, result)
-		}
-		if typ == "event" {
+		case "event":
 			w.client.debug("Feishu event raw headers=%+v payload=%s", frame.Headers, string(payload))
-			if _, err := w.dispatcher.Do(ctx, payload); err != nil {
+			response, err := w.dispatcher.Do(ctx, payload)
+			if err != nil {
 				w.client.warn("Feishu event dispatch failed: %v", err)
 			} else {
 				w.client.debug("received Feishu event frame")
+				// Card button clicks sometimes arrive as event frames. The
+				// dispatcher's reply (toast + updated card) must ride back in
+				// the ack, otherwise the action runs but the button looks dead.
+				if response != nil {
+					encoded, mErr := json.Marshal(response)
+					if mErr != nil {
+						w.client.warn("encode Feishu event response: %v", mErr)
+					} else {
+						_ = json.Unmarshal(encoded, &result)
+					}
+				}
 			}
+		}
+		if complete {
+			w.ack(conn, &frame, result)
 		}
 	}
 }
@@ -437,6 +467,7 @@ func (w *WSClient) writeBinary(conn *websocket.Conn, data []byte) error {
 
 func (w *WSClient) handleCard(payload []byte) map[string]any {
 	var envelope struct {
+		Header   map[string]any `json:"header"`
 		Event    map[string]any `json:"event"`
 		Action   map[string]any `json:"action"`
 		Operator map[string]any `json:"operator"`
@@ -461,6 +492,11 @@ func (w *WSClient) handleCard(payload []byte) map[string]any {
 	}
 	if cardContext, ok := source["context"].(map[string]any); ok {
 		body["context"] = cardContext
+	}
+	if id, _ := envelope.Header["event_id"].(string); id != "" {
+		body["event_id"] = id
+	} else if id, _ := source["event_id"].(string); id != "" {
+		body["event_id"] = id
 	}
 	return w.cardHandler(body)
 }

@@ -27,6 +27,10 @@ type Poller struct {
 	client  *feishu.Client
 	log     Logger
 	chatID  string
+	// chatForSession resolves the chat bound to a session, so a form or
+	// permission card goes to the right conversation instead of whichever
+	// chat happened to send the last message.
+	chatForSession func(string) string
 
 	mu        sync.Mutex
 	forms     map[string]bool
@@ -75,8 +79,28 @@ func (p *Poller) Run(ctx context.Context) {
 	}
 }
 
-func (p *Poller) send(card string) {
-	chat := p.targetChat()
+// SetChatForSession injects a session→chat resolver (from the session store).
+func (p *Poller) SetChatForSession(fn func(string) string) {
+	p.mu.Lock()
+	p.chatForSession = fn
+	p.mu.Unlock()
+}
+
+func (p *Poller) send(card string) { p.sendTo("", card) }
+
+func (p *Poller) sendTo(sessionID, card string) {
+	chat := ""
+	if sessionID != "" {
+		p.mu.Lock()
+		fn := p.chatForSession
+		p.mu.Unlock()
+		if fn != nil {
+			chat = fn(sessionID)
+		}
+	}
+	if chat == "" {
+		chat = p.targetChat() // fallback to the last active chat
+	}
 	if chat == "" {
 		return
 	}
@@ -98,7 +122,7 @@ func (p *Poller) pollForms(ctx context.Context) {
 		if seen {
 			continue
 		}
-		p.send(feishu.BuildFormCard(form))
+		p.sendTo(form.SessionID, feishu.BuildFormCard(form))
 		if p.log != nil {
 			p.log.Info("form card sent: %s", form.ID)
 		}
@@ -139,7 +163,7 @@ func (p *Poller) pollPermissions(ctx context.Context) {
 			},
 		}
 		b, _ := jsonMarshal(card)
-		p.send(string(b))
+		p.sendTo(perm.SessionID, string(b))
 	}
 }
 

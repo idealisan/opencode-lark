@@ -1,129 +1,202 @@
 package feishu
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
 
 var (
-	headingRE = regexp.MustCompile(`(?m)^(#{1,6})\s+(.*)$`)
-	quoteRE   = regexp.MustCompile(`(?m)^>\s?(.*)$`)
-	hrRE      = regexp.MustCompile(`(?m)^\s*(---+|\*\*\*+|___+)\s*$`)
-	imgRE     = regexp.MustCompile(`!\[([^\]]*)\]\(([^)]+)\)`)
-	taskRE    = regexp.MustCompile(`(?m)^(\s*)- \[([ xX])\]\s+`)
+	fenceRE      = regexp.MustCompile("^\\s*(```|~~~)")
+	headingRE    = regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
+	taskRE       = regexp.MustCompile(`^(\s*)[-*+]\s+\[([ xX])\]\s+`)
+	quoteRE      = regexp.MustCompile(`^>\s?(.*)$`)
+	ruleRE       = regexp.MustCompile(`^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$`)
+	tableDelimRE = regexp.MustCompile(`^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$`)
+	imageRE      = regexp.MustCompile(`!\[([^\]]*)\]\(([^)]*)\)`)
+	listItemRE   = regexp.MustCompile(`^(\s+)([-*+]\s+.*)$`)
 )
 
 // ToFeishuMarkdown adapts Markdown to the subset supported by Feishu cards.
+// It mirrors src/feishu/markdown.ts: a line-based state machine keeps fenced
+// code blocks untouched and rewrites the constructs Feishu cannot render.
 func ToFeishuMarkdown(text string) string {
-	if strings.TrimSpace(text) == "" {
-		return " "
+	if text == "" {
+		return ""
 	}
-	// Protect fenced code blocks.
-	var codes []string
-	text = regexp.MustCompile("(?s)```(.*?)```").ReplaceAllStringFunc(text, func(m string) string {
-		codes = append(codes, m)
-		return "\x00CODE" + string(rune('a'+len(codes)-1)) + "\x00"
-	})
-
-	// GFM tables -> nested lists.
-	text = convertTables(text)
-
-	// Headings -> bold.
-	text = headingRE.ReplaceAllString(text, "**$2**")
-	// Task lists.
-	text = taskRE.ReplaceAllStringFunc(text, func(m string) string {
-		groups := taskRE.FindStringSubmatch(m)
-		mark := "☐"
-		if strings.EqualFold(groups[2], "x") {
-			mark = "☑"
-		}
-		return groups[1] + "- " + mark + " "
-	})
-	// Quotes.
-	text = quoteRE.ReplaceAllString(text, "▎ $1")
-	// Horizontal rules.
-	text = hrRE.ReplaceAllString(text, "---")
-	// Images: remote URLs become links, others become alt（url）.
-	text = imgRE.ReplaceAllStringFunc(text, func(m string) string {
-		g := imgRE.FindStringSubmatch(m)
-		alt, u := g[1], g[2]
-		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-			return "[" + alt + "](" + u + ")"
-		}
-		return alt + "（" + u + "）"
-	})
-	// Normalize nested list indentation: 2 spaces -> 4.
 	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimLeft(line, " ")
-		n := len(line) - len(trimmed)
-		if n > 0 && n%2 == 0 {
-			lines[i] = strings.Repeat(" ", n*2) + trimmed
-		}
-	}
-	text = strings.Join(lines, "\n")
+	out := make([]string, 0, len(lines))
+	inFence := false
 
-	// Restore code blocks.
-	for i, code := range codes {
-		marker := "\x00CODE" + string(rune('a'+i)) + "\x00"
-		text = strings.ReplaceAll(text, marker, code)
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+
+		if fenceRE.MatchString(line) {
+			inFence = !inFence
+			out = append(out, line)
+			continue
+		}
+		if inFence {
+			out = append(out, line)
+			continue
+		}
+
+		// GFM table -> nested list.
+		if isTableHeader(lines, i) {
+			header := splitRow(line)
+			rows := make([][]string, 0)
+			j := i + 2
+			for j < len(lines) && strings.Contains(lines[j], "|") && strings.TrimSpace(lines[j]) != "" {
+				rows = append(rows, splitRow(lines[j]))
+				j++
+			}
+			out = append(out, convertTable(header, rows)...)
+			i = j - 1
+			continue
+		}
+
+		// Headings -> bold.
+		if m := headingRE.FindStringSubmatch(line); m != nil {
+			out = append(out, "**"+strings.TrimSpace(m[2])+"**")
+			continue
+		}
+
+		// Task lists -> checkbox glyphs.
+		if m := taskRE.FindStringSubmatch(line); m != nil {
+			box := "☐"
+			if strings.EqualFold(m[2], "x") {
+				box = "☑"
+			}
+			out = append(out, m[1]+"- "+box+" "+line[len(m[0]):])
+			continue
+		}
+
+		// Quotes.
+		if m := quoteRE.FindStringSubmatch(line); m != nil {
+			if m[1] != "" {
+				out = append(out, "▎ "+m[1])
+			} else {
+				out = append(out, "▎")
+			}
+			continue
+		}
+
+		// Horizontal rules (including "- - -", "* * *", "_ _ _").
+		if ruleRE.MatchString(line) {
+			out = append(out, "---")
+			continue
+		}
+
+		// Normalise nested-list indentation: Feishu needs 4 spaces per level.
+		if m := listItemRE.FindStringSubmatch(line); m != nil {
+			level := len(m[1]) / 2
+			if level < 1 {
+				level = 1
+			}
+			out = append(out, strings.Repeat("    ", level)+m[2])
+			continue
+		}
+
+		out = append(out, line)
 	}
-	return text
+
+	return neutralizeImagesOutsideFences(strings.Join(out, "\n"))
 }
 
-// convertTables turns simple GFM tables into nested bullet lists.
-func convertTables(text string) string {
+// neutralizeImagesOutsideFences renders images as links or plain text, leaving
+// anything inside a fenced code block alone. Feishu validates every image
+// target as an image_key; agent text never carries one.
+func neutralizeImagesOutsideFences(text string) string {
 	lines := strings.Split(text, "\n")
-	var out []string
-	for i := 0; i < len(lines); {
-		line := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(line, "|") && strings.HasSuffix(line, "|") && strings.Contains(line, "|") && i+1 < len(lines) {
-			sep := strings.TrimSpace(lines[i+1])
-			if isSeparatorRow(sep) {
-				header := splitRow(line)
-				out = append(out, "- **"+header[0]+"**")
-				for _, h := range header[1:] {
-					out = append(out, "    - "+h+"：")
-				}
-				i += 2
-				for i < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i]), "|") {
-					row := splitRow(strings.TrimSpace(lines[i]))
-					if len(row) == 0 || isSeparatorRow(strings.TrimSpace(lines[i])) {
-						i++
-						continue
-					}
-					out = append(out, "    - **"+row[0]+"**")
-					for j := 1; j < len(row) && j < len(header); j++ {
-						out = append(out, "        - "+header[j]+"："+row[j])
-					}
-					i++
-				}
-				continue
-			}
+	inFence := false
+	for i, line := range lines {
+		if fenceRE.MatchString(line) {
+			inFence = !inFence
+			continue
 		}
-		out = append(out, lines[i])
-		i++
+		if !inFence {
+			lines[i] = neutralizeImages(line)
+		}
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(lines, "\n")
+}
+
+func neutralizeImages(line string) string {
+	return imageRE.ReplaceAllStringFunc(line, func(m string) string {
+		g := imageRE.FindStringSubmatch(m)
+		label := strings.TrimSpace(g[1])
+		if label == "" {
+			label = "图片"
+		}
+		target := ""
+		if fields := strings.Fields(g[2]); len(fields) > 0 {
+			target = fields[0]
+		}
+		if target == "" {
+			return label
+		}
+		if strings.HasPrefix(strings.ToLower(target), "http://") || strings.HasPrefix(strings.ToLower(target), "https://") {
+			return "[" + label + "](" + target + ")"
+		}
+		return label + "（" + target + "）"
+	})
 }
 
 func splitRow(line string) []string {
-	line = strings.Trim(line, "|")
-	parts := strings.Split(line, "|")
+	s := strings.TrimSpace(line)
+	s = strings.TrimPrefix(s, "|")
+	s = strings.TrimSuffix(s, "|")
+	parts := strings.Split(s, "|")
 	for i := range parts {
 		parts[i] = strings.TrimSpace(parts[i])
 	}
 	return parts
 }
 
-func isSeparatorRow(line string) bool {
-	if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+func isTableHeader(lines []string, i int) bool {
+	if i+1 >= len(lines) || !strings.Contains(lines[i], "|") {
 		return false
 	}
-	for _, c := range strings.ReplaceAll(line, "|", "") {
-		if c != '-' && c != ':' && c != ' ' {
-			return false
+	delim := lines[i+1]
+	if !strings.Contains(delim, "-") || !tableDelimRE.MatchString(delim) {
+		return false
+	}
+	return len(splitRow(delim)) >= 1 && len(splitRow(lines[i])) >= 1
+}
+
+// convertTable turns each data row into a bold first-column label followed by
+// 4-space-indented "key：value" items. The header row itself is not emitted.
+func convertTable(header []string, rows [][]string) []string {
+	out := make([]string, 0, len(rows)*2)
+	for _, row := range rows {
+		cells := append([]string(nil), row...)
+		first := ""
+		if len(cells) > 0 {
+			first = cells[0]
+			cells = cells[1:]
+		}
+		label := first
+		if label == "" && len(header) > 0 {
+			label = header[0]
+		}
+		if label != "" {
+			out = append(out, "- **"+label+"**")
+		} else {
+			out = append(out, "-")
+		}
+		for idx, value := range cells {
+			if value == "" {
+				continue
+			}
+			key := ""
+			if idx+1 < len(header) {
+				key = header[idx+1]
+			}
+			if key == "" {
+				key = fmt.Sprintf("列%d", idx+2)
+			}
+			out = append(out, "    - "+key+"："+value)
 		}
 	}
-	return strings.Contains(line, "-")
+	return out
 }

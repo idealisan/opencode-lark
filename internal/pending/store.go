@@ -11,6 +11,7 @@ type Prompt struct {
 	ID     string
 	Text   string
 	ChatID string
+	Files  []map[string]string
 	Msg    *types.FeishuMessageEvent
 }
 
@@ -25,12 +26,12 @@ func New() *Store {
 	return &Store{m: map[string][]Prompt{}, byID: map[string]Prompt{}}
 }
 
-func (s *Store) Add(sessionID, text, chatID string, msg *types.FeishuMessageEvent) string {
+func (s *Store) Add(sessionID, text, chatID string, files []map[string]string, msg *types.FeishuMessageEvent) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextID++
 	id := fmtID(s.nextID)
-	p := Prompt{ID: id, Text: text, ChatID: chatID, Msg: msg}
+	p := Prompt{ID: id, Text: text, ChatID: chatID, Files: files, Msg: msg}
 	s.m[sessionID] = append(s.m[sessionID], p)
 	s.byID[id] = p
 	return id

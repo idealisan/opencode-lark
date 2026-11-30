@@ -55,6 +55,15 @@ func (h *Handler) register() {
 	h.cmds["/自动关闭"] = cmdAutoClose
 }
 
+// Has reports whether name is a bridge command (with or without the slash).
+func (h *Handler) Has(name string) bool {
+	_, ok := h.cmds[strings.TrimSpace(name)]
+	if !ok {
+		_, ok = h.cmds["/"+strings.TrimLeft(name, "/")]
+	}
+	return ok
+}
+
 func (h *Handler) Names() []string {
 	out := make([]string, 0, len(h.cmds))
 	for k := range h.cmds {

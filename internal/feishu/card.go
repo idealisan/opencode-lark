@@ -28,13 +28,17 @@ type StreamingCard struct {
 	chatID    string
 	messageID string
 
-	fullText  string
-	status    string
-	tools     []ToolCall
-	concise   bool
-	closed    bool
-	textDirty bool
-	toolDirty bool
+	fullText string
+	status   string
+	tools    []ToolCall
+	// subtaskButton adds a clickable "查看子任务" action to the card body.
+	subtaskButtonID    string
+	subtaskButtonLabel string
+	concise            bool
+	closed             bool
+	closeOnce          sync.Once
+	textDirty          bool
+	toolDirty          bool
 
 	lastSync    time.Time
 	lastContent string
@@ -116,6 +120,15 @@ func (c *StreamingCard) AddTool(id, name, title, state string) {
 	c.toolDirty = true
 }
 
+// SetSubtaskButton adds/last-wins a clickable view_subagent button.
+func (c *StreamingCard) SetSubtaskButton(childID, label string) {
+	c.mu.Lock()
+	c.subtaskButtonID = childID
+	c.subtaskButtonLabel = label
+	c.toolDirty = true
+	c.mu.Unlock()
+}
+
 func (c *StreamingCard) SetStatus(status string) {
 	if c.concise {
 		return
@@ -151,8 +164,10 @@ func (c *StreamingCard) buildElements() []map[string]any {
 			lines = append(lines, line)
 		}
 		elements = append(elements, map[string]any{
-			"tag":              "collapsible_panel",
-			"expanded":         false,
+			"tag": "collapsible_panel",
+			// Keep the tool panel open while the turn is running and collapse
+			// it when the card is closed, like the JS streaming card.
+			"expanded":         !c.closed,
 			"background_color": "grey-50",
 			"border":           map[string]any{"color": "grey", "corner_radius": "8px"},
 			"padding":          "8px 8px 8px 8px",
@@ -169,6 +184,23 @@ func (c *StreamingCard) buildElements() []map[string]any {
 	}
 	if c.status != "" {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": c.status})
+	}
+	if c.subtaskButtonID != "" {
+		label := c.subtaskButtonLabel
+		if label == "" {
+			label = "查看子任务"
+		}
+		elements = append(elements, map[string]any{
+			"tag": "action",
+			"actions": []map[string]any{{
+				"tag":  "button",
+				"text": map[string]any{"tag": "plain_text", "content": "🔗 " + label},
+				"type": "primary",
+				"value": map[string]any{
+					"action": "view_subagent", "childSessionId": c.subtaskButtonID,
+				},
+			}},
+		})
 	}
 	if len(elements) == 0 {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": " "})
@@ -233,6 +265,7 @@ func (c *StreamingCard) sync(force bool) {
 	closed := c.closed
 	messageID := c.messageID
 	chatID := c.chatID
+	sealed := c.sealed
 	elements := c.buildElements()
 	count := countTags(elements)
 	content := c.contentLocked()
@@ -247,7 +280,7 @@ func (c *StreamingCard) sync(force bool) {
 	ctx := context.Background()
 
 	// Element budget exceeded: seal the old card and continue in a new one.
-	if messageID != "" && count > 180 && !c.sealed {
+	if messageID != "" && count > 180 && !sealed {
 		// Seal the old card with a truncation notice, then start a fresh card
 		// with only the tail of the text so we don't resend the oversized card.
 		sealed := map[string]any{
@@ -296,19 +329,23 @@ func (c *StreamingCard) sync(force bool) {
 func (c *StreamingCard) lock()   { <-c.queue }
 func (c *StreamingCard) unlock() { c.queue <- struct{}{} }
 
-// Close flushes the final text/status and forces one last sync.
+// Close flushes the final text/status and forces one last sync. Guarded by
+// sync.Once because two turns/listeners can share one card and both call
+// Close — a second close(c.done) would panic and crash the whole bridge.
 func (c *StreamingCard) Close(finalText, status string) {
-	c.mu.Lock()
-	if finalText != "" {
-		c.fullText = finalText
-	}
-	if status != "" {
-		c.status = status
-	}
-	c.closed = true
-	c.mu.Unlock()
-	close(c.done)
-	c.sync(true)
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		if finalText != "" {
+			c.fullText = finalText
+		}
+		if status != "" {
+			c.status = status
+		}
+		c.closed = true
+		c.mu.Unlock()
+		close(c.done)
+		c.sync(true)
+	})
 }
 
 func (c *StreamingCard) MessageID() string {

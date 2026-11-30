@@ -13,3 +13,5 @@ opencode-lark.jsonc
 
 .opencode-lark/
 bin/
+TMP/
+.idea/

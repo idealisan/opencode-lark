@@ -250,10 +250,48 @@ func deriveToolTitle(v any) string {
 	return ""
 }
 
+// formatTokens mirrors src/streaming/usage.ts formatTokens:
+// 1234 -> "1.2k", 1_500_000 -> "1.5M", 1_004_600_000 -> "1.00B".
+func formatTokens(n int64) string {
+	abs := n
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case abs >= 999_950_000:
+		return fmt.Sprintf("%.2fB", float64(n)/1_000_000_000)
+	case abs >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case abs >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func nestedNumber(v any, key string) int64 {
+	if m, ok := v.(map[string]any); ok {
+		return number(m[key])
+	}
+	return 0
+}
+
 func formatUsage(tokens map[string]any) string {
 	in := number(tokens["input"])
 	out := number(tokens["output"])
-	return fmt.Sprintf("tokens: %d in / %d out", in, out)
+	reasoning := number(tokens["reasoning"])
+	cacheRead := nestedNumber(tokens["cache"], "read")
+	cacheWrite := nestedNumber(tokens["cache"], "write")
+	total := in + out + reasoning + cacheRead + cacheWrite
+	// Cache hit rate: cache.read / (cache.read + fresh input).
+	hit := 0.0
+	if cacheRead+in > 0 {
+		hit = float64(cacheRead) / float64(cacheRead+in)
+	}
+	pct := fmt.Sprintf("%.2f", hit*100)
+	pct = strings.TrimRight(strings.TrimRight(pct, "0"), ".")
+	return fmt.Sprintf("%s total · %s in / %s out · %s reasoning · cache hit %s%%",
+		formatTokens(total), formatTokens(in), formatTokens(out), formatTokens(reasoning), pct)
 }
 
 func number(v any) int64 {
