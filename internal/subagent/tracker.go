@@ -60,35 +60,6 @@ func (t *Tracker) Summary(ctx context.Context) string {
 	return out
 }
 
-// SummaryWithLinks builds a markdown summary where each subtask has a
-// clickable view_subagent link, mirroring JS streaming-card.addSubtaskButton.
-func (t *Tracker) SummaryWithLinks(ctx context.Context) string {
-	t.mu.Lock()
-	tasks := make([]*Task, 0, len(t.tasks))
-	for _, task := range t.tasks {
-		tasks = append(tasks, task)
-	}
-	t.mu.Unlock()
-	if len(tasks) == 0 {
-		return ""
-	}
-	out := "**子代理任务**\n"
-	for _, task := range tasks {
-		if task.SessionID == "" {
-			children, err := t.gateway.Children(ctx, task.ID)
-			if err == nil && len(children) > 0 {
-				task.SessionID = children[0].ID
-			}
-		}
-		link := ""
-		if task.SessionID != "" {
-			link = fmt.Sprintf(" 🔗 [查看](https://example.com/view_subagent?childSessionId=%s)", task.SessionID)
-		}
-		fmt.Fprintf(&outWriter{&out}, "- %s · %s（%s）%s\n", task.Agent, task.Prompt, task.Status, link)
-	}
-	return out
-}
-
 // ChildSessionID resolves the real opencode child session id for a discovered
 // subtask, looking it up once via /api/session and caching it on the task.
 func (t *Tracker) ChildSessionID(ctx context.Context, callID string) string {
@@ -120,52 +91,98 @@ func (t *Tracker) GetChildMessages(ctx context.Context, sessionID string, limit 
 	}
 	out := make([]MessageSummary, 0, len(msgs))
 	for _, raw := range msgs {
-		var m struct {
+		summary, ok := parseMessageSummary(raw)
+		if ok {
+			out = append(out, summary)
+		}
+	}
+	return out, nil
+}
+
+// parseMessageSummary maps one /api/session/{id}/message entry to a display
+// summary. opencode v2.4.2 stores the role in the top-level "type" field and
+// the body in "content" (text parts and tool parts); older versions used
+// "role"/"text"/"toolCalls" or "parts". All shapes are accepted here.
+func parseMessageSummary(raw json.RawMessage) (MessageSummary, bool) {
+	var m struct {
+		Type string `json:"type"`
+		Role string `json:"role"`
+		Text string `json:"text"`
+		Info struct {
 			Role string `json:"role"`
-			Info struct {
-				Role string `json:"role"`
-			} `json:"info"`
-			Text      string `json:"text"`
-			ToolCalls []any  `json:"toolCalls"`
-			Parts     []struct {
-				Type  string `json:"type"`
-				Text  string `json:"text"`
-				State struct {
-					Status string `json:"status"`
-				} `json:"state"`
-			} `json:"parts"`
-		}
-		if json.Unmarshal(raw, &m) != nil {
-			continue
-		}
-		role := m.Info.Role
-		if role == "" {
-			role = m.Role
-		}
-		text := m.Text
-		if text == "" {
-			for _, p := range m.Parts {
-				if p.Type == "text" && p.Text != "" {
-					text += p.Text
-				}
+		} `json:"info"`
+		Parts   []part `json:"parts"`
+		Content []part `json:"content"`
+		// Legacy toolCalls array (pre-content messages).
+		ToolCalls []json.RawMessage `json:"toolCalls"`
+	}
+	if json.Unmarshal(raw, &m) != nil {
+		return MessageSummary{}, false
+	}
+
+	role := m.Type // v2.4.2: type == "user" / "assistant"
+	if role == "" {
+		role = m.Role
+	}
+	if role == "" {
+		role = m.Info.Role
+	}
+	if role == "" {
+		role = "unknown"
+	}
+
+	text := m.Text
+	if text == "" {
+		for _, p := range m.Parts { // legacy parts[] shape
+			if p.Type == "text" {
+				text += p.Text
 			}
 		}
-		if text == "" {
-			continue
+	}
+	if text == "" {
+		for _, p := range m.Content { // v2.4.2: content[] with type=text
+			if p.Type == "text" {
+				text += p.Text
+			}
 		}
-		summary := MessageSummary{Role: role, Text: text}
-		for _, tc := range m.ToolCalls {
+	}
+
+	summary := MessageSummary{Role: role, Text: text}
+	for _, p := range m.Content { // v2.4.2: tool parts carry the tool name inline
+		if p.Type == "tool" {
+			name := p.Name
+			if name == "" {
+				name = p.Tool // some versions use "tool" instead of "name"
+			}
+			if name == "" {
+				name = "unknown"
+			}
+			summary.ToolCalls = append(summary.ToolCalls, name)
+		}
+	}
+	if len(summary.ToolCalls) == 0 {
+		for _, tc := range m.ToolCalls { // legacy toolCalls[] shape
+			var obj map[string]any
 			name := "unknown"
-			if obj, ok := tc.(map[string]any); ok {
+			if json.Unmarshal(tc, &obj) == nil {
 				if n, ok := obj["name"].(string); ok && n != "" {
 					name = n
 				}
 			}
 			summary.ToolCalls = append(summary.ToolCalls, name)
 		}
-		out = append(out, summary)
 	}
-	return out, nil
+	if text == "" && len(summary.ToolCalls) == 0 {
+		return MessageSummary{}, false
+	}
+	return summary, true
+}
+
+type part struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Name string `json:"name"`
+	Tool string `json:"tool"`
 }
 
 // MessageSummary is one message in the view_subagent card.
@@ -173,18 +190,6 @@ type MessageSummary struct {
 	Role      string
 	Text      string
 	ToolCalls []string
-}
-
-// GetTask returns a task by child session id.
-func (t *Tracker) GetTask(sessionID string) *Task {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, task := range t.tasks {
-		if task.SessionID == sessionID {
-			return task
-		}
-	}
-	return nil
 }
 
 type outWriter struct{ s *string }

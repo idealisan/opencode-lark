@@ -23,10 +23,12 @@ func (g *Gateway) Children(ctx context.Context, parentID string) ([]Session, err
 }
 
 // SendCommand runs one of opencode's own commands (e.g. /review) in a session.
+// opencode v2.4.2 requires body fields "name" and "text" (additionalProperties
+// false); the old {command, arguments} shape is rejected with 400.
 func (g *Gateway) SendCommand(ctx context.Context, sessionID, command, arguments string) error {
-	body := map[string]any{"command": command}
+	body := map[string]any{"name": command}
 	if arguments != "" {
-		body["arguments"] = arguments
+		body["text"] = arguments
 	}
 	_, err := g.request(ctx, http.MethodPost,
 		"/api/session/"+url.PathEscape(sessionID)+"/command", nil, body)

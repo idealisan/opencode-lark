@@ -38,13 +38,17 @@ func New(log Logger) *Handler {
 
 func (h *Handler) register() {
 	h.cmds["/help"] = cmdHelp
+	h.cmds["/帮助"] = cmdHelp
 	h.cmds["/new"] = cmdNew
 	h.cmds["/abort"] = cmdAbort
+	h.cmds["/中断"] = cmdAbort
 	h.cmds["/compact"] = cmdCompact
+	h.cmds["/压缩"] = cmdCompact
 	h.cmds["/状态"] = cmdStatus
 	h.cmds["/status"] = cmdStatus
 	h.cmds["/模型"] = cmdModel
 	h.cmds["/model"] = cmdModel
+	h.cmds["/models"] = cmdModel
 	h.cmds["/agent"] = cmdAgent
 	h.cmds["/模式"] = cmdMode
 	h.cmds["/回复"] = cmdReply
@@ -161,15 +165,19 @@ func cmdModel(c *Context) (string, bool) {
 	if c.SessionID == "" {
 		return "当前没有会话", true
 	}
-	id := c.Args[0]
-	provider := "anthropic"
-	if len(c.Args) > 1 {
-		provider = c.Args[1]
+	// The real /模型 menu encodes the choice as "provider|id" (see
+	// bridge.cmdModelMenu). Do not guess a provider when the separator is
+	// missing — that silently switched to a model the user never asked for.
+	arg := strings.TrimSpace(strings.Join(c.Args, " "))
+	sep := strings.Index(arg, "|")
+	if sep <= 0 || sep == len(arg)-1 {
+		return "用法：/模型 <provider>|<model>，或 /模型 查看列表", true
 	}
-	if err := c.Gateway.SwitchModel(c.Ctx, c.SessionID, id, provider, ""); err != nil {
+	providerID, modelID := arg[:sep], arg[sep+1:]
+	if err := c.Gateway.SwitchModel(c.Ctx, c.SessionID, modelID, providerID, ""); err != nil {
 		return "切换模型失败：" + err.Error(), true
 	}
-	return "已切换模型：" + id, true
+	return "已切换模型：" + modelID, true
 }
 
 func cmdAgent(c *Context) (string, bool) {
@@ -194,11 +202,12 @@ func cmdAgent(c *Context) (string, bool) {
 	return "已切换 agent：" + c.Args[0], true
 }
 
+// The commands below are shadow placeholders: the real implementations live
+// in bridge.go and are dispatched before this handler. Returning ("", false)
+// lets the caller fall through instead of showing a false success if one of
+// them is ever reached here.
 func cmdMode(c *Context) (string, bool) {
-	if len(c.Args) == 0 {
-		return "当前模式：标准。发送 /思考 开启深度思考，/回复 简洁 切换简洁回复。", true
-	}
-	return "已设置模式：" + c.Args[0], true
+	return "", false
 }
 
 func cmdReply(c *Context) (string, bool) {
@@ -209,7 +218,7 @@ func cmdReply(c *Context) (string, bool) {
 }
 
 func cmdProject(c *Context) (string, bool) {
-	return "当前项目目录由 OPENCODE_CWD 配置", true
+	return "", false
 }
 
 func cmdSessions(c *Context) (string, bool) {
@@ -226,16 +235,13 @@ func cmdSessions(c *Context) (string, bool) {
 }
 
 func cmdConnect(c *Context) (string, bool) {
-	if len(c.Args) == 0 {
-		return "用法：/connect <sessionID>", true
-	}
-	return "已连接会话：" + c.Args[0], true
+	return "", false
 }
 
 func cmdUpdate(c *Context) (string, bool) {
-	return "升级流程请在服务器上执行包管理器更新", true
+	return "", false
 }
 
 func cmdAutoClose(c *Context) (string, bool) {
-	return "用法：/自动关闭 15|30|60|0（分钟，0=不自动关闭）", true
+	return "", false
 }

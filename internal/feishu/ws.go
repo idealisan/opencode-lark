@@ -83,6 +83,27 @@ func (w *WSClient) Close() {
 	w.stopOnce.Do(func() { close(w.stop) })
 }
 
+// clampPingInterval converts a server-supplied ping interval (in seconds)
+// into a safe time.Duration. A non-positive value falls back to the default;
+// positive values are bounded to [5s, 300s] so time.NewTicker can never be
+// handed a non-positive duration (which would panic).
+func clampPingInterval(seconds int) time.Duration {
+	const (
+		defaultSec = 120
+		minSec     = 5
+		maxSec     = 300
+	)
+	if seconds <= 0 {
+		seconds = defaultSec
+	}
+	if seconds < minSec {
+		seconds = minSec
+	} else if seconds > maxSec {
+		seconds = maxSec
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // buildDispatcher wires the SDK dispatcher for message events, plus no-op
 // handlers for subscribed-but-unused events (avoids "not found handler").
 func (w *WSClient) buildDispatcher() {
@@ -266,7 +287,7 @@ func (w *WSClient) Run(ctx context.Context) error {
 		}
 		if cfg.PingInterval > 0 {
 			w.mu.Lock()
-			w.pingEvery = time.Duration(cfg.PingInterval) * time.Second
+			w.pingEvery = clampPingInterval(cfg.PingInterval)
 			w.mu.Unlock()
 		}
 		conn, _, err := websocket.DefaultDialer.DialContext(ctx, u, nil)
@@ -304,8 +325,13 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	go func() {
 		var ticker *time.Ticker
 		w.mu.Lock()
-		ticker = time.NewTicker(w.pingEvery)
+		every := w.pingEvery
 		w.mu.Unlock()
+		// Defensive fallback: never hand a non-positive duration to NewTicker.
+		if every <= 0 {
+			every = 120 * time.Second
+		}
+		ticker = time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			select {
@@ -356,7 +382,7 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			var cfg wsClientConfig
 			if json.Unmarshal(frame.Payload, &cfg) == nil && cfg.PingInterval > 0 {
 				w.mu.Lock()
-				w.pingEvery = time.Duration(cfg.PingInterval) * time.Second
+				w.pingEvery = clampPingInterval(cfg.PingInterval)
 				w.mu.Unlock()
 			}
 			continue

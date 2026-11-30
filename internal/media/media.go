@@ -3,12 +3,15 @@ package media
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/idealisan/opencode-lark-go/internal/config"
 	"github.com/idealisan/opencode-lark-go/internal/feishu"
@@ -25,6 +28,7 @@ func AttachmentsDir(cfg *config.Config) string {
 // ResolveMentions mirrors JS resolveMentionPlaceholders: replace @_user_N
 // placeholders with the mentioned user's name, and strip the bot's own mention.
 func ResolveMentions(text string, mentions []types.FeishuMention, botID string) string {
+	stripped := false
 	for _, m := range mentions {
 		if m.Key == "" {
 			continue
@@ -32,12 +36,20 @@ func ResolveMentions(text string, mentions []types.FeishuMention, botID string) 
 		replacement := "@" + m.Name
 		if m.ID.OpenID == botID {
 			replacement = "" // strip the bot's own @ so the model doesn't see it
+			stripped = true
 		}
 		text = strings.ReplaceAll(text, m.Key, replacement)
 	}
-	// Collapse spaces left by stripped mentions.
-	text = strings.Join(strings.Fields(text), " ")
-	return text
+	if !stripped {
+		return text // preserve newlines/formatting for messages without a bot mention
+	}
+	// Only collapse the extra spaces left by a stripped bot mention — per line,
+	// so multi-line text, code blocks and lists keep their structure.
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.Join(strings.Fields(line), " ")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Prepare converts a Feishu message into prompt text and file:// attachments.
@@ -46,7 +58,8 @@ func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 	var obj struct {
 		Text string `json:"text"`
 	}
-	if err := jsonUnmarshal([]byte(msg.Content), &obj); err == nil && obj.Text != "" {
+	if err := jsonUnmarshal([]byte(msg.Content), &obj); err == nil && obj.Text != "" &&
+		msg.MessageType != "image" && msg.MessageType != "file" {
 		return obj.Text, nil, nil
 	}
 	switch msg.MessageType {
@@ -80,7 +93,8 @@ func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 		if filename == "" {
 			filename = key + ".bin"
 		}
-		filename = filepath.Base(filename)
+		displayName := filepath.Base(filename)
+		filename = uniqueFilename(displayName)
 		path := filepath.Join(dir, filename)
 		if err := os.WriteFile(path, data, 0o644); err != nil {
 			return "", nil, err
@@ -88,10 +102,15 @@ func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 		abs, _ := filepath.Abs(path)
 		uri := "file://" + abs
 		files := []map[string]string{{"uri": uri, "name": filename}}
+		label := "文件"
 		if typ == "image" {
-			return "", files, nil
+			label = "图片"
 		}
-		return "", files, nil
+		desc := fmt.Sprintf("[用户发送了%s: %s]", label, displayName)
+		if obj.Text != "" {
+			return obj.Text + "\n" + desc, files, nil
+		}
+		return desc, files, nil
 	case "post":
 		text, files, err := parsePost(ctx, cfg, client, messageID, msg.Content)
 		return text, files, err
@@ -148,7 +167,7 @@ func parsePost(ctx context.Context, cfg *config.Config, client *feishu.Client, m
 					if filename == "" {
 						filename = elem.ImageKey + ".png"
 					}
-					filename = filepath.Base(filename)
+					filename = uniqueFilename(filepath.Base(filename))
 					path := filepath.Join(dir, filename)
 					if err := os.WriteFile(path, data, 0o644); err == nil {
 						abs, _ := filepath.Abs(path)
@@ -171,6 +190,20 @@ func parsePost(ctx context.Context, cfg *config.Config, client *feishu.Client, m
 
 func jsonUnmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
+}
+
+// uniqueFilename keeps the original extension/name but prefixes a timestamp
+// and random suffix so two attachments with the same name don't overwrite
+// each other on disk.
+func uniqueFilename(name string) string {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand failing is extremely rare; UnixNano still avoids collisions.
+		return fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext)
+	}
+	return fmt.Sprintf("%s_%d_%s%s", stem, time.Now().UnixMilli(), hex.EncodeToString(b[:]), ext)
 }
 
 // ExtractPaths finds local file paths mentioned in agent output.

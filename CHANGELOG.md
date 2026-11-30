@@ -4,7 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## 0.6.9 (2026-11-30)
+## 0.6.11 (2026-11-30)
+
+### Fixed
+- **原生命令修复**：`SendCommand` 的 body 字段名由 `{command, arguments}` 改为 v2.4.2 要求的 `{name, text}`，修复所有 `/review` 等 opencode 原生命令 400 失败。
+- **首条斜杠命令**：欢迎卡不再把 `[Lark context]` 前缀塞进消息正文，修复新会话第一条 `/help` 被当普通 prompt 的问题。
+- **多行文本保留**：`ResolveMentions` 只在剥离 bot @ 时按行压缩空格，用户换行/代码块/列表不再被压成一行。
+- **排队/打断流程**：排队消息改为串行处理，避免多条回复并发共用一张卡导致串话/丢答案；"打断"先等旧轮真正停止再发新 prompt。
+- **崩溃/竞态**：5 处 `Close()` 加 `sync.Once`（防 stop channel 二次关闭 panic）；WebSocket ping 与心跳间隔加 clamp（防 `NewTicker(0)` panic）；watchdog 与事件循环的共享变量加锁；404 重试前关闭旧卡释放 goroutine；debounce timer 竞态修复。
+- **附件**：下载失败给出明确提示而非静默丢弃；同名附件生成唯一文件名避免互相覆盖；纯图片/文件补描述文本。
+- **子任务卡**：消息解析适配 v2.4.2 的 `content[]`/顶层 `type` 字段，修复详情卡恒空。
+- **命令别名**：补 `/帮助`、`/中断`、`/压缩`、`/models`；移除占位命令的假成功文案。
+- **死代码清理**：删除无调用的占位函数与 `var _` 死变量。
+
+## 0.6.10 (2026-11-30)
 
 ### Fixed
 - **WebSocket 握手**：连接建立后立即发 ping 帧（官方 SDK 行为），修复此前最长 120 秒收不到任何飞书消息的问题。

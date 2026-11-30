@@ -38,6 +38,7 @@ type Poller struct {
 	questions map[string]bool
 	formsData map[string]*opencode.FormInfo
 	stop      chan struct{}
+	closeOnce sync.Once
 }
 
 func New(gateway *opencode.Gateway, client *feishu.Client, chatID string, log Logger) *Poller {
@@ -49,7 +50,9 @@ func New(gateway *opencode.Gateway, client *feishu.Client, chatID string, log Lo
 	}
 }
 
-func (p *Poller) Close() { close(p.stop) }
+func (p *Poller) Close() {
+	p.closeOnce.Do(func() { close(p.stop) })
+}
 
 func (p *Poller) SetChatID(chatID string) {
 	p.mu.Lock()
@@ -215,16 +218,16 @@ func (p *Poller) HandleAction(ctx context.Context, action *types.FeishuCardActio
 			content = "好的，下一条消息时启动新版本"
 		}
 		return map[string]any{"toast": map[string]any{"type": "info", "content": content}}
-	case "view_subagent":
-		return map[string]any{"toast": map[string]any{"type": "info", "content": "正在加载子任务…"}}
-	case "model_menu":
-		return map[string]any{"toast": map[string]any{"type": "info", "content": "模型菜单：请在终端发送 /模型 查看和切换"}}
-	case "session_connect":
-		return map[string]any{"toast": map[string]any{"type": "info", "content": "会话列表：请在终端发送 /sessions 查看"}}
-	case "idle_stop":
-		return map[string]any{"toast": map[string]any{"type": "info", "content": "定时关闭设置：请在终端发送 /自动关闭"}}
+	// The actions below are handled by bridge.HandleCardAction, which the
+	// caller tries first. Returning nil here means "not handled" so the
+	// caller can fall through — never show a misleading "do it in the
+	// terminal" toast for a button that has a real in-app implementation.
+	case "view_subagent", "model_menu", "session_connect", "idle_stop":
+		return nil
 	}
-	return map[string]any{"toast": map[string]any{"type": "info", "content": "收到，但此按钮暂未实现"}}
+	// Unknown actions are intentionally silent; a fallback toast here would
+	// mislead users into thinking an unimplemented button did something.
+	return nil
 }
 
 func (p *Poller) handleFormSubmit(ctx context.Context, action *types.FeishuCardAction, value map[string]string) map[string]any {

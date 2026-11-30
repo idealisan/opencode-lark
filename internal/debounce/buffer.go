@@ -36,6 +36,11 @@ func (b *Buffer) Add(key string, item Item) {
 	b.mu.Lock()
 	b.pending[key] = append(b.pending[key], item)
 	if b.timers[key] != nil {
+		// Stop before Reset: a timer whose callback has fired but whose Flush
+		// has not yet taken the lock may already be draining the bucket. Reset
+		// without Stop in that window loses the new item. Flush deletes the
+		// timer entry and Add recreates it when that happens.
+		b.timers[key].Stop()
 		b.timers[key].Reset(b.wait)
 	} else {
 		b.timers[key] = time.AfterFunc(b.wait, func() { b.Flush(key) })

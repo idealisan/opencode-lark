@@ -36,6 +36,7 @@ type Supervisor struct {
 	cmd         *exec.Cmd
 	last        time.Time
 	stop        chan struct{}
+	closeOnce   sync.Once
 	idleStopped bool
 }
 
@@ -193,7 +194,7 @@ func (s *Supervisor) Stop() {
 }
 
 func (s *Supervisor) Close() {
-	close(s.stop)
+	s.closeOnce.Do(func() { close(s.stop) })
 	s.Stop()
 }
 

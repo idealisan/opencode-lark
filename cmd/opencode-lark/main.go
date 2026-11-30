@@ -4,9 +4,7 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -283,6 +281,3 @@ func run(log *logging.Logger) error {
 	log.Info("bridge running (webhook :%d)", cfg.Feishu.WebhookPort)
 	return bridge.Run(ctx, events)
 }
-
-var _ = base64.StdEncoding
-var _ = http.MethodGet

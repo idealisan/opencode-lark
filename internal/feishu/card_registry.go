@@ -18,12 +18,13 @@ type OpenCardState struct {
 
 // CardRegistry persists open cards to open-card.json.
 type CardRegistry struct {
-	path   string
-	mu     sync.Mutex
-	data   map[string]OpenCardState
-	ticker *time.Ticker
-	stop   chan struct{}
-	cards  map[string]*StreamingCard
+	path      string
+	mu        sync.Mutex
+	data      map[string]OpenCardState
+	ticker    *time.Ticker
+	stop      chan struct{}
+	closeOnce sync.Once
+	cards     map[string]*StreamingCard
 }
 
 func NewCardRegistry(dataDir string) *CardRegistry {
@@ -113,7 +114,9 @@ func (r *CardRegistry) Restore(ctx context.Context, client *Client) {
 }
 
 func (r *CardRegistry) Close() {
-	close(r.stop)
-	r.ticker.Stop()
-	r.save()
+	r.closeOnce.Do(func() {
+		close(r.stop)
+		r.ticker.Stop()
+		r.save()
+	})
 }

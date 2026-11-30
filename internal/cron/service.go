@@ -89,12 +89,13 @@ func (s parsedSchedule) delay(now time.Time) time.Duration {
 }
 
 type Service struct {
-	cfg     *config.Config
-	gateway *opencode.Gateway
-	client  *feishu.Client
-	log     Logger
-	stop    chan struct{}
-	wg      sync.WaitGroup
+	cfg       *config.Config
+	gateway   *opencode.Gateway
+	client    *feishu.Client
+	log       Logger
+	stop      chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 
 	// IsExpectedDown suppresses heartbeat alerts when the opencode server was
 	// stopped on purpose (idle auto-stop). Set with SetExpectedDownCheck.
@@ -131,7 +132,7 @@ func (s *Service) Run(ctx context.Context) {
 }
 
 func (s *Service) Close() {
-	close(s.stop)
+	s.closeOnce.Do(func() { close(s.stop) })
 	s.wg.Wait()
 }
 
@@ -308,9 +309,26 @@ func (s *Service) waitForResponse(ctx context.Context, sessionID string) string 
 	return timedOut
 }
 
+// clampHeartbeatInterval keeps the configured millisecond interval in a safe
+// range before it is converted to time.Duration. Multiplying a large int64 by
+// time.Millisecond can overflow into a non-positive duration, which would make
+// time.NewTicker panic; clamping in milliseconds first avoids that.
+func clampHeartbeatInterval(ms int64) time.Duration {
+	const (
+		minMs = int64(1_000)      // 1s
+		maxMs = int64(86_400_000) // 24h
+	)
+	if ms < minMs {
+		ms = minMs
+	} else if ms > maxMs {
+		ms = maxMs
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (s *Service) runHeartbeat(ctx context.Context) {
 	defer s.wg.Done()
-	interval := time.Duration(s.cfg.Heartbeat.IntervalMs) * time.Millisecond
+	interval := clampHeartbeatInterval(s.cfg.Heartbeat.IntervalMs)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

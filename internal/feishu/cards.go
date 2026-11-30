@@ -49,16 +49,6 @@ func cardJSON(v map[string]any) string {
 	return string(b)
 }
 
-// BuildThinkingIndicator is the "thinking..." placeholder card (unused by the
-// bridge — progress is shown with a Typing reaction and the streaming card).
-func BuildThinkingIndicator() string {
-	return cardJSON(map[string]any{
-		"config":   map[string]any{"wide_screen_mode": true},
-		"header":   header("🤔 思考中...", "blue"),
-		"elements": []map[string]any{{"tag": "div", "text": larkMd("正在处理你的消息，请稍候...")}},
-	})
-}
-
 // BuildResponseCard mirrors buildResponseCard (28KB limit, 4000 char truncate).
 func BuildResponseCard(msg string) string {
 	if len([]rune(msg)) > 4000 {

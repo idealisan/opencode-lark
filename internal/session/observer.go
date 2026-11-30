@@ -16,12 +16,13 @@ type Logger interface {
 // Observer polls active sessions and notifies when a session not owned by the
 // bridge becomes active (e.g. started from the TUI).
 type Observer struct {
-	gateway *opencode.Gateway
-	log     Logger
-	mu      sync.Mutex
-	known   map[string]bool
-	onSeen  func(string)
-	stop    chan struct{}
+	gateway   *opencode.Gateway
+	log       Logger
+	mu        sync.Mutex
+	known     map[string]bool
+	onSeen    func(string)
+	stop      chan struct{}
+	closeOnce sync.Once
 }
 
 func NewObserver(gateway *opencode.Gateway, log Logger, onSeen func(string)) *Observer {
@@ -55,4 +56,6 @@ func (o *Observer) Run(ctx context.Context) {
 	}
 }
 
-func (o *Observer) Close() { close(o.stop) }
+func (o *Observer) Close() {
+	o.closeOnce.Do(func() { close(o.stop) })
+}

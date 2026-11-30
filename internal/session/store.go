@@ -4,7 +4,6 @@ package session
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -153,5 +152,3 @@ func (s *Store) ValidateAndCleanupStale(ctx context.Context, gateway interface {
 	}
 	return nil
 }
-
-var _ = fmt.Sprintf

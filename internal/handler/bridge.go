@@ -248,6 +248,14 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 			}
 		}
 		return nil
+	case "idle_stop":
+		// The idle-stop card's buttons carry a command like /自动关闭 15.
+		if cmd := value["command"]; cmd != "" {
+			if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+				return map[string]any{"toast": map[string]any{"type": "success", "content": reply}}
+			}
+		}
+		return nil
 	case "pending_prompt":
 		choice := value["choice"]
 		id := value["pendingId"]
@@ -261,9 +269,24 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 		}
 		if choice == "interrupt" {
 			if p, ok := b.pending.Take(id); ok {
-				// Abort the running turn, then send the queued prompt with its files.
+				// Abort the running turn, then WAIT for it to actually stop before
+				// starting the queued prompt. Otherwise the old turn's interrupted
+				// event can close the new card after it is created.
 				_ = b.gateway.Abort(ctx, value["sessionID"])
-				go b.processMessageWith(ctx, p.Msg, p.Text, p.Files)
+				go func() {
+					sid := value["sessionID"]
+					for i := 0; i < 25; i++ { // up to 5s
+						statuses, err := b.gateway.ActiveStatuses(context.Background())
+						if err != nil {
+							break
+						}
+						if _, busy := statuses[sid]; !busy {
+							break
+						}
+						time.Sleep(200 * time.Millisecond)
+					}
+					_ = b.processMessageWith(context.Background(), p.Msg, p.Text, p.Files)
+				}()
 			}
 			return map[string]any{
 				"toast": map[string]any{"type": "success", "content": "已打断，正在发送…"},
@@ -472,16 +495,23 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	text, files, err := media.Prepare(ctx, b.cfg, b.client, ev.MessageID, ev.Message)
 	if err != nil {
 		b.log.Warn("prepare media: %v", err)
+		// Tell the user (via the model's answer) why the attachment is missing
+		// instead of silently dropping it and leaving the message unanswered.
+		if text == "" {
+			text = fmt.Sprintf("[附件处理失败：%v]", err)
+		} else {
+			text += fmt.Sprintf("\n[附件处理失败：%v]", err)
+		}
 	}
 	// Replace @_user_N placeholders with names, strip our own mention.
 	text = media.ResolveMentions(text, ev.Mentions, b.botID)
 
-	// First message in this chat: send the command menu and inject Lark context.
-	firstGreeting := b.welcome.ShouldGreet(ev.ChatID, b.cfg.Feishu.AppID)
-	if firstGreeting {
+	// First message in this chat: send the command menu only. Never prepend
+	// context to `text` here — doing so turns a first-message "/help" into a
+	// plain prompt (the slash check below would no longer match). Lark context
+	// is injected later by larkTag() inside processMessageWith.
+	if b.welcome.ShouldGreet(ev.ChatID, b.cfg.Feishu.AppID) {
 		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive", feishu.BuildHelpCard())
-		text = fmt.Sprintf("[Lark context] chat=%s sender=%s attachments=%s\n%s",
-			ev.ChatID, ev.Sender.SenderID.OpenID, media.AttachmentsDir(b.cfg), text)
 	}
 
 	b.mu.Lock()
@@ -611,7 +641,7 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 	// Lark context signature: full context on the first message of a session,
 	// a lightweight "[Lark] from: <name>" tag afterwards. This lets the model
 	// tell who is speaking in group chats.
-	if b.cfg.LarkSignature {
+	if b.cfg.LarkSignature && !strings.Contains(text, "[Lark context]") && !strings.Contains(text, "[Lark] from:") {
 		text += "\n" + b.larkTag(sessionID, ev)
 	}
 
@@ -622,6 +652,10 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 	b.proc.Own(sessionID)
 	var fullText string
 	var lastUsage string
+	// The listener callback (Run's event loop) writes fullText/lastUsage while
+	// the watchdog callback (its own goroutine) reads them in closeTurn. Guard
+	// both with this mutex; never hold it across card.Close/unsub/etc.
+	var turnMu sync.Mutex
 	var unsub func()
 	var once sync.Once
 	var watchdog *time.Timer
@@ -631,8 +665,13 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 			if watchdog != nil {
 				watchdog.Stop()
 			}
-			status := "✅ 已完成"
+			// Snapshot the streamed text/usage under lock; do the slow work
+			// (SendOutbound, card.Close, ...) after releasing it.
+			turnMu.Lock()
 			final := fullText
+			usage := lastUsage
+			turnMu.Unlock()
+			status := "✅ 已完成"
 			switch state {
 			case "error":
 				status = "❌ 失败"
@@ -650,9 +689,9 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 				}
 			}
 			b.progress.Stop(context.Background(), ev.MessageID)
-			_ = media.SendOutbound(context.Background(), b.cfg, b.client, ev.ChatID, media.ExtractPaths(fullText))
-			if lastUsage != "" {
-				status += " · " + lastUsage
+			_ = media.SendOutbound(context.Background(), b.cfg, b.client, ev.ChatID, media.ExtractPaths(final))
+			if usage != "" {
+				status += " · " + usage
 			}
 			card.Close(final, status)
 			b.mu.Lock()
@@ -668,8 +707,17 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 			}
 			unsub()
 			b.proc.Unown(sessionID)
-			for _, item := range b.pending.Drain(sessionID) {
-				go b.processMessageWith(context.Background(), item.Msg, item.Text, item.Files)
+			// Flush queued prompts strictly in order. Starting them as separate
+			// goroutines makes them share one card and one session concurrently,
+			// so answers interleave and a finished turn Unowns the session under
+			// a still-running one (JS watchQueuedTurn is serial).
+			queued := b.pending.Drain(sessionID)
+			if len(queued) > 0 {
+				go func(items []pending.Prompt) {
+					for _, item := range items {
+						_ = b.processMessageWith(context.Background(), item.Msg, item.Text, item.Files)
+					}
+				}(queued)
 			}
 		})
 	}
@@ -680,8 +728,11 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 			watchdog.Reset(120 * time.Second)
 		}
 		if payload["text"] != nil {
-			fullText = payload["text"].(string)
-			card.SetText(fullText)
+			text := payload["text"].(string)
+			turnMu.Lock()
+			fullText = text
+			turnMu.Unlock()
+			card.SetText(text)
 			return
 		}
 		if payload["tool"] == true {
@@ -690,8 +741,11 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 			return
 		}
 		if payload["usage"] != nil {
-			lastUsage = fmt.Sprint(payload["usage"])
-			card.SetStatus("⏳ 运行中… · " + lastUsage)
+			usage := fmt.Sprint(payload["usage"])
+			turnMu.Lock()
+			lastUsage = usage
+			turnMu.Unlock()
+			card.SetStatus("⏳ 运行中… · " + usage)
 			return
 		}
 		if payload["subagent"] != nil {
@@ -742,6 +796,13 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 			_ = b.store.Delete(key)
 			unsub()
 			b.proc.Unown(sessionID)
+			// newCard created a fresh StreamingCard (and its throttleLoop
+			// goroutine) for this attempt. Close it and drop the map entry so
+			// the recursive retry starts clean instead of leaking a live card.
+			card.Close("", "")
+			b.mu.Lock()
+			delete(b.cards, ev.ChatID)
+			b.mu.Unlock()
 			return b.processMessageWithRetry(ctx, ev, text, files, true, opCommand...)
 		}
 		b.progress.Stop(context.Background(), ev.MessageID)
