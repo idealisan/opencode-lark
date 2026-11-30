@@ -5,9 +5,19 @@
 ## 构建
 
 ```bash
-make build          # 产出 ./opencode-lark（约 15 MB，静态链接）
+make build          # 产出 ./opencode-lark（约 11–12 MB，静态链接）
 make vet            # 静态检查
 ```
+
+预编译二进制可从 [v0.6.0 Release](https://github.com/idealisan/opencode-lark/releases/tag/v0.6.0) 下载，包含 **7 个平台**：
+
+| OS | 架构 |
+|----|------|
+| Windows | amd64、arm64（`.exe`） |
+| macOS | amd64、arm64 |
+| Linux | amd64、arm64、**armv7** |
+
+每个二进制都附带 `.sha256` 校验文件。JS/Bun 版源码包（`.tar.gz` / `.zip`）也在同一 Release 中。发布由 `.github/workflows/release.yml` 在 push `v*` tag 时自动构建。
 
 也可以直接：
 ```bash
@@ -31,13 +41,28 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o opencode-lark ./cmd/opencod
 
 ```
 cmd/opencode-lark/main.go   启动流程（配置 → 网关 → 数据库 → WS/SSE → 桥接）
-internal/config             配置加载（JSONC / env）
-internal/logging            结构化日志（标准库）
-internal/opencode           opencode HTTP 网关 + SSE 事件流
-internal/feishu             Feishu REST、卡片、Markdown、WebSocket（protobuf pbbp2）
+
+agent 侧：
+internal/opencode           HTTP 网关 + SSE 事件流 + form/question/permission/command
+internal/command            斜杠命令处理器
+internal/interactive        form/permission/question 轮询与回调
+internal/subagent           子任务追踪
+internal/supervisor         opencode 进程启停（含 Windows 平台拆分）
+internal/cron               定时任务与心跳
+
+聊天侧：
+internal/feishu             REST、卡片、Markdown、WebSocket（protobuf pbbp2）、状态注册表
+internal/webhook            HTTP 事件/卡片回调服务
+internal/channel            多账号 .env.* 选择
+internal/media              附件下载与出站上传
+internal/progress           思考中 reaction
+
+通用：
+internal/handler            总桥接（消息路由、流式卡片、404 自愈、排队、命令分发）
 internal/streaming          SSE 事件 → Action
-internal/handler            消息路由与流式卡片桥接
-internal/session            SQLite 会话映射（modernc/sqlite，纯 Go）
+internal/session            SQLite 映射、stale 校验、Observer
+internal/config / logging / types / utils
+internal/replymode / pending / welcome / debounce / upgrade
 ```
 
 ## 与原版的协议一致性

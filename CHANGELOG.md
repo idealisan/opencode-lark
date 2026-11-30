@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.6.0 (2026-11-30)
+
+### Added
+- **Go 重写版**（`go` 分支）：单二进制、无 bun/Node.js/CGO 依赖。含完整初始化向导（平台选择 + 终端二维码扫码）、opencode 网关与 SSE、Feishu REST/ WebSocket（protobuf pbbp2）、流式卡片、斜杠命令、表单/权限/问答轮询、Webhook 回调、进程自动启停、附件处理、子代理追踪、Cron/心跳、多账号选择等，功能对标原 TypeScript 版。
+- **多平台 Release**：`.github/workflows/release.yml` 在 push `v*` tag 时构建 JS 源码包与 7 个平台的 Go 二进制（Windows/macOS/Linux × amd64/arm64，另加 Linux armv7），并附带 sha256 校验文件。
+- 平台选择加入初始化向导（Feishu / Lark），避免 Lark 用户被写成飞书配置。
+
+### Fixed
+- Windows 交叉编译失败：将 supervisor 的进程管理拆分为 Unix/Windows 平台实现。
+- 流式卡片回复文本重复累加、最终卡片未发出的两个致命缺陷。
+
 ## 0.5.1 (2026-11-28)
 
 ### Fixed

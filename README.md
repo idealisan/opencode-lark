@@ -83,6 +83,8 @@ Downloaded files are saved to `${OPENCODE_CWD}/.opencode-lark/attachments/` (fal
 ## Install
 
 > **Note**: [Bun](https://bun.sh) is the required runtime — this project uses `bun:sqlite` which is Bun-only.
+>
+> **Prefer a single binary?** The [`go` branch](https://github.com/idealisan/opencode-lark/tree/go) has a full Go rewrite with no Bun/Node.js/CGO dependency. Prebuilt binaries for Windows/macOS/Linux (amd64, arm64, plus Linux armv7) and a JS source bundle are available on the [v0.6.0 release](https://github.com/idealisan/opencode-lark/releases/tag/v0.6.0). See [`GO.md`](GO.md).
 
 ### One-shot (new machine)
 

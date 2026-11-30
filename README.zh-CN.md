@@ -83,6 +83,8 @@ opencode TUI
 ## 安装
 
 > **注意**：[Bun](https://bun.sh) 是必需的运行时，本项目使用 `bun:sqlite`，仅 Bun 支持。
+>
+> **想要单二进制？** [`go` 分支](https://github.com/idealisan/opencode-lark/tree/go) 是完整的 Go 重写版，不依赖 Bun/Node.js/CGO。[v0.6.0 Release](https://github.com/idealisan/opencode-lark/releases/tag/v0.6.0) 提供 Windows/macOS/Linux（amd64、arm64，另含 Linux armv7）预编译二进制及 JS 源码包。详见 [`GO.md`](GO.md)。
 
 ### 一台新机器，一条命令
 
