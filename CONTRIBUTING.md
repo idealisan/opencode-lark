@@ -1,96 +1,91 @@
-# Contributing to opencode-lark
+# Contributing to opencode-lark (Go)
 
-Thanks for your interest in contributing. This guide covers everything you need to get started.
-
-For architecture details, see [AGENTS.md](./AGENTS.md).
+Thanks for your interest in contributing. This branch contains the **Go implementation**; see [README.md](README.md) for usage and [GO.md](GO.md) for technical notes.
 
 ## Prerequisites
 
-- **Node.js >= 22**
-- **bun** (package manager and runtime): [bun.sh](https://bun.sh)
-- **opencode** installed locally: running `opencode` in a terminal should start the TUI and HTTP server on port 4096
-- **Feishu/Lark app** with an App ID and App Secret (WebSocket long-connection mode, not webhook polling)
+- **Go 1.27+**
+- **opencode** installed locally (`opencode serve` should answer on port 4096), or let the bridge start it for you
+- A **Feishu/Lark app** with App ID and App Secret (long-connection WebSocket mode)
 
-## Dev Setup
+## Dev setup
 
 ```bash
-# Clone and install
-git clone <repo-url> opencode-lark
+git clone -b go https://github.com/idealisan/opencode-lark.git
 cd opencode-lark
-bun install
+go mod download
 
-# Configure environment
-cp .env.example .env
-# Fill in FEISHU_APP_ID and FEISHU_APP_SECRET
+# Configure via the wizard (recommended)
+go run ./cmd/opencode-lark init
 
-# Configure the app (optional, auto-derived from .env if absent)
-cp opencode-lark.example.jsonc opencode-lark.jsonc
-# Customize as needed
+# Or set environment variables directly
+export FEISHU_APP_ID=cli_xxx
+export FEISHU_APP_SECRET=xxx
+export OPENCODE_SERVER_PASSWORD=xxx
 ```
 
-## Running Locally
+## Running locally
 
-Start opencode in one terminal (any project directory):
+Start opencode in one terminal if you are not using the supervisor:
 
 ```bash
-opencode
+opencode serve --port 4096
 ```
 
-Start the bridge in another terminal:
+Run the bridge in another:
 
 ```bash
-bun run dev
+go run ./cmd/opencode-lark
 ```
 
-`dev` mode runs with `--watch`, so code changes restart the process automatically.
-
-## Testing
+## Build and checks
 
 ```bash
-bun run test:run
+make build          # static single binary ./opencode-lark
+make vet            # go vet ./...
+go build ./...      # compile every package
+gofmt -w cmd/ internal/
 ```
 
-This runs [vitest](https://vitest.dev) scoped to the `src/` directory. Tests cover:
+`make build` uses `CGO_ENABLED=0` and `-trimpath -ldflags="-s -w"` so the result is a statically linked binary with no external runtime dependencies.
 
-- Feishu message deduplication
-- Session discovery and binding logic
-- SSE event processing and sub-agent tracking
-- Config loading and env-var interpolation
-- Memory (SQLite) operations
+## Cross-compilation
 
-> Don't use `bun test` directly. It picks up both `src/` and `dist/` test files, which causes double-runs. Always use `bun run test:run`.
-
-## Building
+The release workflow covers all platforms; locally you can reproduce any target:
 
 ```bash
-bun run build
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o opencode-lark.exe ./cmd/opencode-lark
+CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -o opencode-lark-darwin-arm64 ./cmd/opencode-lark
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm   GOARM=7 go build -o opencode-lark-linux-armv7 ./cmd/opencode-lark
 ```
 
-Compiles TypeScript to `dist/` via `tsc`. The build must exit cleanly before submitting a PR.
+`internal/supervisor` has platform-specific files (`process_unix.go` / `process_windows.go`). If you add OS-specific behavior, keep that split and verify all seven targets compile.
 
-## Code Style
+## Code style
 
-- TypeScript strict mode throughout. No `any` unless genuinely unavoidable.
-- Follow the patterns in the file you're editing. Consistency matters more than personal preference.
-- No linter is configured. Just match the surrounding code.
+- Standard Go formatting (`gofmt`) and naming conventions.
+- Keep packages focused: `internal/opencode` owns agent I/O, `internal/feishu` owns chat I/O, `internal/handler` only wires them.
+- Prefer small interfaces over concrete coupling when adding a new agent or chat platform.
+- Log through the `logging.Logger`, never `fmt.Println`.
 
 ## Submitting a PR
 
-1. Fork the repo and create a feature branch: `git checkout -b feat/your-feature`
-2. Make your changes. Keep commits focused.
-3. Run `bun run test:run` and `bun run build`. Both must pass.
-4. Push your branch and open a PR against `main`.
-5. Describe what changed and why. Link any related issues.
+1. Fork and branch: `git checkout -b feat/your-feature`
+2. Make focused commits.
+3. Run `gofmt -w cmd/ internal/`, `make vet` and `make build`; all must pass.
+4. Cross-compile at least the platform you changed if touching platform code.
+5. Push and open a PR against the `go` branch.
+6. Describe what changed and why, and link related issues.
 
-A maintainer will review and may request changes before merging.
+## Reporting bugs
 
-## Reporting Bugs
+Open an issue with:
 
-Open an issue and include:
+- Expected vs. actual behavior
+- Logs (they go to stderr; use `LOG_LEVEL=debug` or `LOG_FORMAT=json`)
+- OS, architecture, Go version and opencode version
+- Minimal reproduction steps
 
-- What you expected to happen
-- What actually happened (logs help a lot)
-- Your environment: OS, Node version, bun version, opencode version
-- Minimal steps to reproduce
+## Releasing
 
-Logs go to stderr. Capture them with `bun run dev 2>/tmp/feishu-bridge.log` and attach the relevant section.
+Push a `v*` tag. `.github/workflows/release.yml` builds the JS source bundle and seven Go binaries, then publishes them as a GitHub Release with sha256 checksums.
