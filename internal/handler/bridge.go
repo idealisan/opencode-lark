@@ -180,6 +180,23 @@ func (b *Bridge) DedupCardAction(action *types.FeishuCardAction) bool {
 
 // HandleCardAction processes bridge-specific card callbacks (pending prompt
 // choices and sub-agent views). Returns nil when not handled here.
+// isHelpCommand matches /help and its "/" alias.
+func isHelpCommand(text string) bool {
+	t := strings.TrimSpace(text)
+	return t == "/help" || t == "/"
+}
+
+// replyCommandResult presents a command's text result as an interactive card
+// in the callback response. Feishu redraws the clicked card atomically with the
+// card carried in the response — do NOT also ReplyMessage/SendMessage here, or
+// the user sees two identical result cards.
+func (b *Bridge) replyCommandResult(reply string) map[string]any {
+	if strings.TrimSpace(reply) == "" {
+		return nil
+	}
+	return feishu.CardCallbackResponse(feishu.BuildFinalResponseCard(reply))
+}
+
 // cardKey resolves the correct feishu session key for a card callback. A card
 // created by the bridge stores the exact key (chatID for p2p, chatID:rootID for
 // group threads) in its menu entry; use it instead of the bare chatID from the
@@ -187,6 +204,21 @@ func (b *Bridge) DedupCardAction(action *types.FeishuCardAction) bool {
 func (b *Bridge) cardKey(menuID, chatID string) string {
 	if entry := b.menuForAction(menuID, chatID); entry != nil && entry.Key != "" {
 		return entry.Key
+	}
+	// The help card has no menu entry (menu="help" is treated as no menu).
+	// In group threads the real key is "chatID:rootID" — find it from the
+	// session store so card commands resolve the right session there too.
+	if mappings, err := b.store.List(context.Background()); err == nil {
+		var best string
+		var latest int64
+		for _, m := range mappings {
+			if (m.FeishuKey == chatID || strings.HasPrefix(m.FeishuKey, chatID+":")) && m.LastActive >= latest {
+				best, latest = m.FeishuKey, m.LastActive
+			}
+		}
+		if best != "" {
+			return best
+		}
 	}
 	return chatID
 }
@@ -201,32 +233,59 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 		}
 		if isNewCommand(cmd) {
 			reply := b.createAndBindSession(ctx, b.cardKey(value["menu"], action.OpenChatID), action.OpenChatID)
-			if reply != "" {
-				b.sendText(action.OpenChatID, reply)
+			if result := b.replyCommandResult(reply); result != nil {
+				return result
 			}
 			return nil
 		}
 		if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, b.cardKey(value["menu"], action.OpenChatID), action.OpenMessageID, value["menu"], cmd); handled {
-			if reply != "" {
-				b.sendText(action.OpenChatID, reply)
-			}
 			// Return the freshly published card in the callback response so
 			// Feishu redraws atomically (PATCH alone leaves stale UI state).
 			if r := b.menuCardResponse(value["menu"], action.OpenChatID); len(r) > 0 {
 				return r
 			}
-			return nil
+			// No menu card (e.g. /状态, /abort): present the result as a card
+			// replying to the clicked message, not a detached plain text.
+			return b.replyCommandResult(reply)
+		}
+		// Commands like /状态, /abort, /compact depend on a SessionID. The card
+		// callback context has none, so resolve it from the store via the same
+		// feishu key used for messages (chatID for p2p, chatID:rootID for group
+		// threads). Without this those commands always report "当前没有会话".
+		cardSessionID := ""
+		key := b.cardKey(value["menu"], action.OpenChatID)
+		if mapping, err := b.store.Get(key); err == nil && mapping != nil {
+			cardSessionID = mapping.SessionID
+		} else {
+			b.mu.Lock()
+			cardSessionID = b.chatSession[action.OpenChatID]
+			b.mu.Unlock()
 		}
 		reply, handled := b.commands.Handle(&command.Context{
-			Ctx: ctx, ChatID: action.OpenChatID, Text: cmd, Gateway: b.gateway, Log: b.log,
+			Ctx: ctx, ChatID: action.OpenChatID, SessionID: cardSessionID, Text: cmd, Gateway: b.gateway, Log: b.log,
 		})
 		if !handled {
 			return nil
 		}
-		if strings.TrimSpace(cmd) == "/help" {
-			_, _ = b.client.SendMessage(ctx, action.OpenChatID, "interactive", feishu.BuildHelpCard())
-		} else if reply != "" {
-			b.sendText(action.OpenChatID, reply)
+		if isHelpCommand(cmd) {
+			// The card in the callback response redraws the clicked card in
+			// place — do NOT also PATCH the same message (double update race).
+			return feishu.CardCallbackResponse(feishu.BuildHelpCard())
+		}
+		if strings.TrimSpace(cmd) == "/回复" || strings.TrimSpace(cmd) == "/reply" {
+			// No-arg reply button: show a choice card instead of usage text.
+			return feishu.CardCallbackResponse(feishu.BuildReplyModeCard(
+				b.replyMode.Get(action.OpenChatID), value["menu"], ""))
+		}
+		// /回复 must update the store on BOTH paths (typed and card button),
+		// before returning the result card below.
+		if fields := strings.Fields(cmd); len(fields) > 0 && (fields[0] == "/回复" || fields[0] == "/reply") && len(fields) > 1 {
+			if concise, ok := command.ParseReplyMode(strings.Join(fields[1:], " ")); ok {
+				b.replyMode.Set(action.OpenChatID, concise)
+			}
+		}
+		if result := b.replyCommandResult(reply); result != nil {
+			return result
 		}
 		return nil
 	case "view_subagent":
@@ -922,15 +981,17 @@ func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent
 	if !handled {
 		return
 	}
-	if strings.TrimSpace(text) == "/help" {
+	if isHelpCommand(text) {
 		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive", feishu.BuildHelpCard())
 		return
 	}
 	b.sendText(ev.ChatID, reply)
-	if strings.HasPrefix(text, "/回复") {
+	if strings.HasPrefix(text, "/回复") || strings.HasPrefix(text, "/reply") {
 		parts := strings.Fields(text)
 		if len(parts) > 1 {
-			b.replyMode.Set(ev.ChatID, parts[1] == "简洁")
+			if concise, ok := command.ParseReplyMode(strings.Join(parts[1:], " ")); ok {
+				b.replyMode.Set(ev.ChatID, concise)
+			}
 		}
 	}
 }

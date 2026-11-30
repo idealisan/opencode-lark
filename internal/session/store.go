@@ -98,7 +98,7 @@ func (s *Store) Cleanup(maxAge time.Duration) error {
 // List returns all mappings, for startup validation.
 func (s *Store) List(ctx context.Context) ([]types.SessionMapping, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT feishu_key, session_id, agent, created_at, last_active, is_bound
-		FROM feishu_sessions`)
+		FROM feishu_sessions ORDER BY last_active DESC`)
 	if err != nil {
 		return nil, err
 	}

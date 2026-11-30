@@ -52,6 +52,7 @@ func (h *Handler) register() {
 	h.cmds["/agent"] = cmdAgent
 	h.cmds["/模式"] = cmdMode
 	h.cmds["/回复"] = cmdReply
+	h.cmds["/reply"] = cmdReply
 	h.cmds["/项目"] = cmdProject
 	h.cmds["/sessions"] = cmdSessions
 	h.cmds["/connect"] = cmdConnect
@@ -127,7 +128,9 @@ func cmdCompact(c *Context) (string, bool) {
 	if err := c.Gateway.CompactSession(c.Ctx, c.SessionID); err != nil {
 		return "压缩失败：" + err.Error(), true
 	}
-	return "已压缩上下文", true
+	// The API only queues the compaction — it returns before the summary
+	// exists. Do not claim the context is already compacted.
+	return "已提交压缩请求，完成后上下文会更新", true
 }
 
 func cmdStatus(c *Context) (string, bool) {
@@ -140,11 +143,27 @@ func cmdStatus(c *Context) (string, bool) {
 	for id, st := range statuses {
 		fmt.Fprintf(&b, "- %s: %s\n", id, st.Type)
 	}
-	if c.SessionID != "" {
-		fmt.Fprintf(&b, "当前会话：%s\n", c.SessionID)
-		if msgs, err := c.Gateway.Messages(c.Ctx, c.SessionID, 1, "desc"); err == nil {
-			fmt.Fprintf(&b, "历史消息：%d 条\n", len(msgs))
+	if c.SessionID == "" {
+		return b.String(), true
+	}
+	fmt.Fprintf(&b, "当前会话：%s\n", c.SessionID)
+	// GetSession returns (nil, nil) on 404 — a bound session may have been
+	// deleted on the server without the bridge noticing.
+	if session, err := c.Gateway.GetSession(c.Ctx, c.SessionID); err == nil && session != nil {
+		if session.Title != "" {
+			fmt.Fprintf(&b, "会话标题：%s\n", session.Title)
 		}
+		if session.Model.ProviderID != "" && session.Model.ID != "" {
+			fmt.Fprintf(&b, "模型：%s/%s\n", session.Model.ProviderID, session.Model.ID)
+		}
+	}
+	if len(statuses) == 0 {
+		b.WriteString("会话空闲\n")
+	}
+	// limit<=0 makes Gateway omit the limit query param, so this is the real
+	// total rather than the 5 messages the JS status card reads for tokens.
+	if msgs, err := c.Gateway.Messages(c.Ctx, c.SessionID, 0, ""); err == nil {
+		fmt.Fprintf(&b, "历史消息：%d 条\n", len(msgs))
 	}
 	return b.String(), true
 }
@@ -210,11 +229,34 @@ func cmdMode(c *Context) (string, bool) {
 	return "", false
 }
 
+// ParseReplyMode mirrors src/handler/command-handler.ts parseReplyMode. It is
+// exported so the bridge validates the exact same argument before writing the
+// reply-mode store — otherwise an alias could be reported as one mode and
+// persisted as another.
+func ParseReplyMode(arg string) (concise bool, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "简洁", "简短", "concise", "simple", "short":
+		return true, true
+	case "标准", "详细", "standard", "normal":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func cmdReply(c *Context) (string, bool) {
 	if len(c.Args) == 0 {
-		return "用法：/回复 简洁|完整", true
+		return "用法：/回复 简洁|标准", true
 	}
-	return "回复模式已记录：" + c.Args[0], true
+	concise, ok := ParseReplyMode(strings.Join(c.Args, " "))
+	if !ok {
+		return "用法：/回复 简洁|标准（也支持 简短/concise/simple/short、标准/详细/standard/normal）", true
+	}
+	mode := "标准"
+	if concise {
+		mode = "简洁"
+	}
+	return "回复模式已设为：" + mode, true
 }
 
 func cmdProject(c *Context) (string, bool) {

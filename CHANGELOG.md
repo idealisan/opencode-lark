@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.6.13 (2026-11-30)
+
+### Fixed
+- **help 菜单命令结果**：卡片按钮点击不再返回空 ack / 独立纯文本——命令结果作为卡片在回调响应中原地更新所点卡片，`/help` 不再双次更新。
+- **卡片命令 SessionID**：`/状态`、`/abort`、`/compact` 等从 help 卡点击时，从 store 按会话键解析 SessionID 并传入命令上下文（原来缺失导致"当前没有会话"/空白结果）；群聊线程用 `last_active` 最新映射兜底。
+- **/状态内容**：显示会话标题与模型、会话空闲状态，历史消息文案改为诚实表述（原来恒为"1 条"）。
+- **/回复**：支持 5 个别名且结果卡与 store 写入一致（原来 `concise` 等别名会显示"简洁"但存成标准）；补 `/reply`、`/` 别名。
+- **/compact**：改为"已提交压缩请求"而非立即假成功。
+
 ## 0.6.12 (2026-11-30)
 
 ### Fixed

@@ -256,6 +256,153 @@ func BuildHelpCard() string {
 	})
 }
 
+// BuildReplyModeCard mirrors buildReplyModeCard in command-handler.ts. The
+// buttons carry an explicit mode so clicking one writes a valid value to the
+// store; wire no-arg /回复 (and the help card's 💬 回复 button) to this card
+// instead of the plain usage text.
+func BuildReplyModeCard(concise bool, menuID, notice string) string {
+	current := "标准"
+	if concise {
+		current = "简洁"
+	}
+	intro := "**当前：" + current + "**\n选一种："
+	if notice != "" {
+		intro = notice + "\n**当前：" + current + "**"
+	}
+	makeBtn := func(mode, label string) map[string]any {
+		typ := "default"
+		if (mode == "简洁") == concise {
+			typ = "primary"
+			label = "✅ " + label
+		}
+		return button(label, typ, map[string]any{
+			"action": "command_execute", "menu": menuID, "command": "/回复 " + mode,
+		})
+	}
+	return cardJSON(map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": header("💬 回复详细程度", "blue"),
+		"elements": []map[string]any{
+			markdown(intro),
+			actions(makeBtn("简洁", "简洁"), makeBtn("标准", "标准")),
+			markdown("_简洁：只显示回答正文，不显示工具面板和状态行。\n标准：正文 + 工具面板 + 状态行。_"),
+		},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Status card — ported from command-handler.ts buildStatusCard (/状态).
+// This builder is standalone on purpose: cmdStatus still answers in plain
+// text; the bridge can opt into the card without changing the handler.
+// ---------------------------------------------------------------------------
+
+// StatusCardModel is the model in use on the session.
+type StatusCardModel struct {
+	ProviderID string
+	ID         string
+	Variant    string
+}
+
+// StatusCardTokens is the session's cumulative usage.
+type StatusCardTokens struct {
+	Input     int64
+	Output    int64
+	CacheRead int64
+}
+
+// StatusCardData is everything BuildStatusCard needs. It is decoupled from
+// opencode.Session so callers can build it from partial data.
+type StatusCardData struct {
+	SessionID string
+	Title     string
+	Directory string
+	Model     StatusCardModel
+	Agent     string
+	Running   bool
+	Context   int64
+	Limit     int64
+	Tokens    *StatusCardTokens
+}
+
+// formatCardTokens mirrors src/streaming/usage.ts formatTokens.
+func formatCardTokens(n int64) string {
+	abs := n
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case abs >= 999_950_000:
+		return fmt.Sprintf("%.2fB", float64(n)/1_000_000_000)
+	case abs >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case abs >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+// BuildStatusCard shows where the session lives, what it runs, whether a
+// task is active and how full the context window is.
+func BuildStatusCard(data StatusCardData, menuID string) string {
+	lines := []string{}
+	if data.Directory != "" {
+		lines = append(lines, "**工作区**：`"+data.Directory+"`")
+	}
+	session := "`" + data.SessionID + "`"
+	if title := strings.TrimSpace(data.Title); title != "" {
+		session = title + " · " + session
+	}
+	lines = append(lines, "**会话**："+session)
+	if data.Model.ProviderID != "" && data.Model.ID != "" {
+		variant := data.Model.Variant
+		if variant == "" {
+			variant = "default"
+		}
+		lines = append(lines, fmt.Sprintf("**模型**：`%s/%s` · 思考 `%s`", data.Model.ProviderID, data.Model.ID, variant))
+	} else {
+		lines = append(lines, "**模型**：未知（先发一条消息或到 /模型 选一个）")
+	}
+	agent := data.Agent
+	if agent == "" {
+		agent = "build"
+	}
+	lines = append(lines, "**模式**："+agent)
+	task := "⚪ 空闲"
+	if data.Running {
+		task = "🟢 运行中"
+	}
+	lines = append(lines, "**任务**："+task)
+	if data.Context > 0 {
+		ctx := formatCardTokens(data.Context)
+		if data.Limit > 0 {
+			ctx += fmt.Sprintf(" / %s（%.2f%%）", formatCardTokens(data.Limit), float64(data.Context)/float64(data.Limit)*100)
+		}
+		lines = append(lines, "**上下文**："+ctx)
+	}
+	if data.Tokens != nil {
+		lines = append(lines, fmt.Sprintf("**累计**：input %s · output %s · 缓存读 %s",
+			formatCardTokens(data.Tokens.Input), formatCardTokens(data.Tokens.Output), formatCardTokens(data.Tokens.CacheRead)))
+	}
+	cmd := func(label, command string) map[string]any {
+		return button(label, "default", map[string]any{"action": "command_execute", "menu": menuID, "command": command})
+	}
+	return cardJSON(map[string]any{
+		"config": map[string]any{"wide_screen_mode": true},
+		"header": header("📊 状态", "blue"),
+		"elements": []map[string]any{
+			markdown(strings.Join(lines, "\n")),
+			actions(
+				cmd("🔄 刷新", "/状态"),
+				cmd("🧠 模型", "/模型"),
+				cmd("🧩 模式", "/模式"),
+				cmd("💭 思考", "/思考"),
+				cmd("💬 回复", "/回复"),
+			),
+		},
+	})
+}
+
 func splitLines(s string) []string {
 	var out []string
 	cur := ""
