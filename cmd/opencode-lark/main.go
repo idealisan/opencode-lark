@@ -165,6 +165,11 @@ func run(log *logging.Logger) error {
 	defer poller.Close()
 
 	ws := feishu.NewWSClient(client)
+	// Phase 5: bridge (declared before the card handler closure uses it).
+	bridge := handler.New(cfg, gateway, client, ws, store, registry, log, botID)
+	bridge.SetSupervisor(sup)
+	bridge.SetPoller(poller)
+
 	// Card button clicks can arrive over the WebSocket long connection rather
 	// than the webhook. Route them to the same handler and let the WS ack carry
 	// the response back to Feishu.
@@ -198,6 +203,9 @@ func run(log *logging.Logger) error {
 				act.Action.FormValue = fv
 			}
 		}
+		if result := bridge.HandleCardAction(ctx, act); result != nil {
+			return result
+		}
 		return poller.HandleAction(ctx, act)
 	})
 	go func() {
@@ -205,11 +213,6 @@ func run(log *logging.Logger) error {
 			log.Error("feishu websocket: %v", err)
 		}
 	}()
-
-	// Phase 5: bridge.
-	bridge := handler.New(cfg, gateway, client, ws, store, registry, log, botID)
-	bridge.SetSupervisor(sup)
-	bridge.SetPoller(poller)
 
 	hook := webhook.New(cfg.Feishu.VerificationToken, cfg.Feishu.WebhookPort,
 		func(c context.Context, ev *types.FeishuMessageEvent) {

@@ -114,6 +114,16 @@ func (w *WSClient) Run(ctx context.Context) error {
 	// like the JS EventDispatcher, so our downstream code keeps working.
 	eh := dispatcher.NewEventDispatcher("", "")
 
+	// Register no-op handlers for events the app may be subscribed to but the
+	// bridge doesn't act on. Without these the Go SDK logs "not found handler"
+	// errors on every such event (the JS SDK silently ignores them).
+	eh.OnP2MessageReactionCreatedV1(func(ctx context.Context, e *larkim.P2MessageReactionCreatedV1) error {
+		return nil
+	})
+	eh.OnP2MessageReactionDeletedV1(func(ctx context.Context, e *larkim.P2MessageReactionDeletedV1) error {
+		return nil
+	})
+
 	eh.OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
 		if event == nil {
 			return nil

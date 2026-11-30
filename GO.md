@@ -22,6 +22,19 @@ gofmt -w cmd/ internal/
 
 All builds are static (`CGO_ENABLED=0`). `internal/supervisor` is split into `process_unix.go` (`!windows`) and `process_windows.go` so process management compiles on every target.
 
+## Interactive cards
+
+The Go bridge now produces the same interactive cards as the JS version:
+
+- **Help / welcome card** (`BuildHelpCard`) with command buttons (`command_execute` callbacks)
+- **Pending-prompt card** (`BuildPendingPromptCard`) with queue / interrupt / cancel buttons
+- **Form card** (`BuildFormCard`) with single-choice button rows, `select_static` / `multi_select_static` / `input` + submit, matching the JS field names (`action: form_submit`, `sessionId`, `formId`, `field`, `choice`)
+- **Permission card** with once / always / reject buttons (`permission_reply`)
+- **Callback responses** mirroring `interactive-card-response.ts`: toast + updated card
+- **Answered / resolved cards** for forms, permissions and pending prompts
+
+Card callbacks arrive over the WebSocket long connection (`OnP2CardActionTrigger`) and are routed to `Bridge.HandleCardAction` then `Poller.HandleAction`.
+
 ## Official Feishu/Lark SDK
 
 QR onboarding and the WebSocket long connection now use the official

@@ -93,6 +93,57 @@ func (b *Bridge) SetPoller(p *interactive.Poller) { b.poller = p }
 // SetSupervisor attaches the server supervisor so activity delays idle stop.
 func (b *Bridge) SetSupervisor(s *supervisor.Supervisor) { b.sup = s }
 
+// HandleCardAction processes bridge-specific card callbacks (pending prompt
+// choices and sub-agent views). Returns nil when not handled here.
+func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardAction) map[string]any {
+	value := action.Action.Value
+	switch value["action"] {
+	case "command_execute":
+		cmd := value["command"]
+		if cmd == "" {
+			return nil
+		}
+		reply, handled := b.commands.Handle(&command.Context{
+			Ctx: ctx, ChatID: action.OpenChatID, Text: cmd, Gateway: b.gateway, Log: b.log,
+		})
+		if !handled {
+			return nil
+		}
+		return map[string]any{
+			"toast": map[string]any{"type": "success", "content": "已执行 " + cmd},
+			"card":  map[string]any{"type": "raw", "data": feishu.BuildResponseCard(reply)},
+		}
+	case "pending_prompt":
+		choice := value["choice"]
+		id := value["pendingId"]
+		if choice == "cancel" {
+			if _, ok := b.pending.Take(id); ok {
+				return map[string]any{
+					"toast": map[string]any{"type": "info", "content": "已取消"},
+					"card":  map[string]any{"type": "raw", "data": feishu.BuildPendingResolvedCard("cancel")},
+				}
+			}
+		}
+		if choice == "interrupt" {
+			if p, ok := b.pending.Take(id); ok {
+				// Abort the running turn, then send the queued prompt.
+				_ = b.gateway.Abort(ctx, value["sessionID"])
+				go b.processMessageWith(ctx, p.Msg, p.Text, nil)
+			}
+			return map[string]any{
+				"toast": map[string]any{"type": "success", "content": "已打断，正在发送…"},
+				"card":  map[string]any{"type": "raw", "data": feishu.BuildPendingResolvedCard("interrupt")},
+			}
+		}
+		// queue: leave it in the store; it flushes when the turn ends.
+		return map[string]any{
+			"toast": map[string]any{"type": "success", "content": "已排队…"},
+			"card":  map[string]any{"type": "raw", "data": feishu.BuildPendingResolvedCard("queue")},
+		}
+	}
+	return nil
+}
+
 // ForwardSession relays a reply from a session started in the TUI (not by the
 // bridge) back to the Feishu chat it is bound to.
 func (b *Bridge) ForwardSession(ctx context.Context, sessionID string) {
@@ -249,8 +300,9 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	_, busy := b.cards[ev.ChatID]
 	b.mu.Unlock()
 	if busy {
-		b.pending.Add(sessionID, text, ev.ChatID, ev)
-		b.sendText(ev.ChatID, "当前会话正在回复，已排队；完成后会自动继续。")
+		pendingID := b.pending.Add(sessionID, text, ev.ChatID, ev)
+		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive",
+			feishu.BuildPendingPromptCard(pendingID, text, sessionID))
 		return
 	}
 	b.processMessageWith(ctx, ev, text, files)
@@ -286,6 +338,9 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		if err == nil && len(sessions) > 0 {
 			sessionID = sessions[0].ID
 			b.log.Info("reusing existing opencode session %s", sessionID)
+			// Mark owned immediately so SessionObserver does not treat this
+			// session as an external TUI session and forward a duplicate reply.
+			b.proc.Own(sessionID)
 			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
 				Agent: sessions[0].Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true})
 		} else {
@@ -296,6 +351,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 				return err
 			}
 			sessionID = s.ID
+			b.proc.Own(sessionID)
 			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
 				Agent: s.Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli()})
 		}
@@ -307,7 +363,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 
 	// Welcome menu on first message per chat/app.
 	if b.welcome.ShouldGreet(ev.ChatID, b.cfg.Feishu.AppID) {
-		b.sendText(ev.ChatID, "你好！发送 /help 查看可用命令。")
+		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive", feishu.BuildHelpCard())
 	}
 
 	concise := b.replyMode.Get(ev.ChatID)
@@ -382,7 +438,12 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 			return
 		}
 		if payload["subagent"] != nil {
-			card.SetStatus("⏳ 运行中… · " + b.subagents.Summary(context.Background()))
+			summary := b.subagents.Summary(context.Background())
+			// JS streaming-card adds a clickable link per subtask. Our tracker
+			// summary is plain text; keep it as the status line.
+			if summary != "" {
+				card.SetStatus("⏳ 运行中… · " + summary)
+			}
 			return
 		}
 		if payload["idle"] == true {
@@ -446,6 +507,10 @@ func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent
 		Ctx: ctx, ChatID: ev.ChatID, SessionID: sessionID, Text: text, Gateway: b.gateway, Log: b.log,
 	})
 	if !handled {
+		return
+	}
+	if strings.TrimSpace(text) == "/help" {
+		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive", feishu.BuildHelpCard())
 		return
 	}
 	b.sendText(ev.ChatID, reply)

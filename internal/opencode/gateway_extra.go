@@ -103,14 +103,20 @@ func (g *Gateway) ReplyQuestion(ctx context.Context, sessionID, requestID string
 	return err
 }
 
+type FormOption struct {
+	Label       string `json:"label"`
+	Value       string `json:"value"`
+	Description string `json:"description,omitempty"`
+}
+
 type FormField struct {
-	Key         string   `json:"key"`
-	Type        string   `json:"type"`
-	Title       string   `json:"title,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Required    bool     `json:"required,omitempty"`
-	Options     []string `json:"options,omitempty"`
-	Custom      bool     `json:"custom,omitempty"`
+	Key         string       `json:"key"`
+	Type        string       `json:"type"`
+	Title       string       `json:"title,omitempty"`
+	Description string       `json:"description,omitempty"`
+	Required    bool         `json:"required,omitempty"`
+	Options     []FormOption `json:"options,omitempty"`
+	Custom      bool         `json:"custom,omitempty"`
 }
 
 type FormInfo struct {

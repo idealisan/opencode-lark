@@ -14,6 +14,8 @@ import (
 	"github.com/idealisan/opencode-lark-go/internal/types"
 )
 
+func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
+
 type Logger interface {
 	Info(string, ...any)
 	Warn(string, ...any)
@@ -30,6 +32,7 @@ type Poller struct {
 	forms     map[string]bool
 	perms     map[string]bool
 	questions map[string]bool
+	formsData map[string]*opencode.FormInfo
 	stop      chan struct{}
 }
 
@@ -37,13 +40,13 @@ func New(gateway *opencode.Gateway, client *feishu.Client, chatID string, log Lo
 	return &Poller{
 		gateway: gateway, client: client, chatID: chatID, log: log,
 		forms: map[string]bool{}, perms: map[string]bool{}, questions: map[string]bool{},
-		stop: make(chan struct{}),
+		formsData: map[string]*opencode.FormInfo{},
+		stop:      make(chan struct{}),
 	}
 }
 
 func (p *Poller) Close() { close(p.stop) }
 
-// SetChatID updates the chat where interactive cards are posted.
 func (p *Poller) SetChatID(chatID string) {
 	p.mu.Lock()
 	p.chatID = chatID
@@ -56,7 +59,6 @@ func (p *Poller) targetChat() string {
 	return p.chatID
 }
 
-// Run polls every 3 seconds until stopped.
 func (p *Poller) Run(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -69,9 +71,16 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ticker.C:
 			p.pollForms(ctx)
 			p.pollPermissions(ctx)
-			p.pollQuestions(ctx)
 		}
 	}
+}
+
+func (p *Poller) send(card string) {
+	chat := p.targetChat()
+	if chat == "" {
+		return
+	}
+	_, _ = p.client.SendMessage(context.Background(), chat, "interactive", card)
 }
 
 func (p *Poller) pollForms(ctx context.Context) {
@@ -79,48 +88,17 @@ func (p *Poller) pollForms(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	for _, form := range forms {
+	for i := range forms {
+		form := &forms[i]
 		p.mu.Lock()
 		seen := p.forms[form.ID]
 		p.forms[form.ID] = true
+		p.formsData[form.ID] = form
 		p.mu.Unlock()
 		if seen {
 			continue
 		}
-		elements := []map[string]any{}
-		for _, f := range form.Fields {
-			label := f.Title
-			if label == "" {
-				label = f.Key
-			}
-			switch f.Type {
-			case "select", "multi_select":
-				options := make([]map[string]any, 0, len(f.Options))
-				for _, o := range f.Options {
-					options = append(options, map[string]any{"text": map[string]any{"tag": "plain_text", "content": o}, "value": o})
-				}
-				elements = append(elements, map[string]any{
-					"tag": "select", "name": f.Key, "placeholder": map[string]any{"tag": "plain_text", "content": label},
-					"options": options, "multi": f.Type == "multi_select",
-				})
-			default:
-				elements = append(elements, map[string]any{
-					"tag": "input", "name": f.Key, "placeholder": map[string]any{"tag": "plain_text", "content": label},
-				})
-			}
-		}
-		elements = append(elements, map[string]any{
-			"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "提交"},
-			"type": "primary", "action": map[string]any{"tag": "button", "value": map[string]string{"kind": "form", "id": form.ID, "sessionID": form.SessionID}},
-		})
-		card := map[string]any{
-			"schema": "2.0",
-			"config": map[string]any{"wide_screen_mode": true},
-			"header": map[string]any{"title": map[string]any{"tag": "plain_text", "content": form.Title}, "template": "blue"},
-			"body":   map[string]any{"elements": elements},
-		}
-		data, _ := json.Marshal(card)
-		_, _ = p.client.SendMessage(context.Background(), p.targetChat(), "interactive", string(data))
+		p.send(feishu.BuildFormCard(form))
 		if p.log != nil {
 			p.log.Info("form card sent: %s", form.ID)
 		}
@@ -144,69 +122,135 @@ func (p *Poller) pollPermissions(ctx context.Context) {
 		if len(perm.Resources) > 0 {
 			title = perm.Resources[0]
 		}
+		// Build the same three-button permission card as the JS version.
 		card := map[string]any{
-			"schema": "2.0",
 			"config": map[string]any{"wide_screen_mode": true},
 			"header": map[string]any{"title": map[string]any{"tag": "plain_text", "content": "权限请求"}, "template": "orange"},
-			"body": map[string]any{"elements": []map[string]any{
+			"elements": []map[string]any{
 				{"tag": "markdown", "content": fmt.Sprintf("**%s**\n%s", perm.Action, title)},
-				{"tag": "action_group", "actions": []map[string]any{
-					{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "允许一次"}, "value": map[string]string{"kind": "perm", "id": perm.ID, "sessionID": perm.SessionID, "decision": "once"}},
-					{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "总是允许"}, "value": map[string]string{"kind": "perm", "id": perm.ID, "sessionID": perm.SessionID, "decision": "always"}},
-					{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "拒绝"}, "value": map[string]string{"kind": "perm", "id": perm.ID, "sessionID": perm.SessionID, "decision": "reject"}},
+				{"tag": "action", "actions": []map[string]any{
+					{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "允许一次"}, "type": "primary",
+						"value": map[string]any{"action": "permission_reply", "id": perm.ID, "sessionID": perm.SessionID, "reply": "once"}},
+					{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "总是允许"}, "type": "default",
+						"value": map[string]any{"action": "permission_reply", "id": perm.ID, "sessionID": perm.SessionID, "reply": "always"}},
+					{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "拒绝"}, "type": "danger",
+						"value": map[string]any{"action": "permission_reply", "id": perm.ID, "sessionID": perm.SessionID, "reply": "reject"}},
 				}},
-			}},
+			},
 		}
-		data, _ := json.Marshal(card)
-		_, _ = p.client.SendMessage(context.Background(), p.targetChat(), "interactive", string(data))
+		b, _ := jsonMarshal(card)
+		p.send(string(b))
 	}
 }
 
-func (p *Poller) pollQuestions(ctx context.Context) {
-	questions, err := p.gateway.ListQuestions(ctx)
-	if err != nil {
-		return
-	}
-	for _, q := range questions {
-		p.mu.Lock()
-		seen := p.questions[q.ID]
-		p.questions[q.ID] = true
-		p.mu.Unlock()
-		if seen {
-			continue
-		}
-		card := map[string]any{
-			"schema": "2.0",
-			"config": map[string]any{"wide_screen_mode": true},
-			"header": map[string]any{"title": map[string]any{"tag": "plain_text", "content": "问题"}, "template": "purple"},
-			"body": map[string]any{"elements": []map[string]any{
-				{"tag": "markdown", "content": "agent 正在等待回答，请在卡片中操作"},
-			}},
-		}
-		data, _ := json.Marshal(card)
-		_, _ = p.client.SendMessage(context.Background(), p.targetChat(), "interactive", string(data))
-	}
-}
-
-// HandleAction processes a card button callback.
+// HandleAction processes a card button callback, mirroring the JS
+// interactive-card-response.ts: returns a toast + optional updated card.
 func (p *Poller) HandleAction(ctx context.Context, action *types.FeishuCardAction) map[string]any {
 	value := action.Action.Value
-	kind := value["kind"]
-	switch kind {
-	case "form":
-		answer := map[string]any{}
-		for k, v := range action.Action.FormValue {
-			answer[k] = v
+	actionType := value["action"]
+
+	switch actionType {
+	case "form_submit":
+		return p.handleFormSubmit(ctx, action, value)
+	case "permission_reply":
+		reply := value["reply"]
+		if err := p.gateway.ReplyPermission(ctx, value["sessionID"], value["id"], reply, ""); err != nil {
+			return map[string]any{"toast": map[string]any{"type": "error", "content": "回复失败：" + err.Error()}}
 		}
-		if err := p.gateway.ReplyForm(ctx, value["sessionID"], value["id"], answer); err != nil {
-			return map[string]any{"toast": map[string]any{"content": "提交失败：" + err.Error(), "type": "error"}}
+		label := map[string]string{"once": "Allowed (once)", "always": "Always allowed", "reject": "Rejected"}[reply]
+		if label == "" {
+			label = reply
 		}
-		return map[string]any{"toast": map[string]any{"content": "已提交", "type": "success"}}
-	case "perm":
-		if err := p.gateway.ReplyPermission(ctx, value["sessionID"], value["id"], value["decision"], ""); err != nil {
-			return map[string]any{"toast": map[string]any{"content": "回复失败：" + err.Error(), "type": "error"}}
+		content := "✅ " + label
+		typ := "success"
+		if reply == "reject" {
+			content = "❌ " + label
+			typ = "warning"
 		}
-		return map[string]any{"toast": map[string]any{"content": "已回复", "type": "success"}}
+		return map[string]any{
+			"toast": map[string]any{"type": typ, "content": content},
+			"card":  map[string]any{"type": "raw", "data": answeredPermissionCard(reply)},
+		}
+	case "pending_prompt":
+		choice := value["choice"]
+		if choice == "" || choice == "steer" {
+			choice = "queue"
+		}
+		label := map[string]string{"queue": "已排队…", "interrupt": "已打断，正在发送…", "cancel": "已取消"}[choice]
+		typ := "success"
+		if choice == "cancel" {
+			typ = "info"
+		}
+		return map[string]any{
+			"toast": map[string]any{"type": typ, "content": label},
+			"card":  map[string]any{"type": "raw", "data": feishu.BuildPendingResolvedCard(choice)},
+		}
+	case "opencode_restart":
+		content := "正在重启 opencode 服务…"
+		if value["choice"] == "later" {
+			content = "好的，下一条消息时启动新版本"
+		}
+		return map[string]any{"toast": map[string]any{"type": "info", "content": content}}
+	case "view_subagent":
+		return map[string]any{"toast": map[string]any{"type": "info", "content": "正在加载子任务…"}}
 	}
-	return map[string]any{"toast": map[string]any{"content": "收到", "type": "info"}}
+	return map[string]any{}
+}
+
+func (p *Poller) handleFormSubmit(ctx context.Context, action *types.FeishuCardAction, value map[string]string) map[string]any {
+	formID := value["formId"]
+	sessionID := value["sessionID"]
+	p.mu.Lock()
+	form := p.formsData[formID]
+	p.mu.Unlock()
+
+	values := map[string]any{}
+	for k, v := range action.Action.FormValue {
+		values[k] = v
+	}
+	// Single-choice button answers carry the choice directly.
+	if field := value["field"]; field != "" && value["choice"] != "" {
+		values[field] = value["choice"]
+	}
+	if form == nil {
+		// Fallback: use form values as-is.
+		if err := p.gateway.ReplyForm(ctx, sessionID, formID, values); err != nil {
+			return map[string]any{"toast": map[string]any{"type": "error", "content": "提交失败：" + err.Error()}}
+		}
+		return map[string]any{"toast": map[string]any{"type": "info", "content": "正在提交选择…"}}
+	}
+	answer := feishu.FormAnswer(form, values)
+	if err := p.gateway.ReplyForm(ctx, sessionID, formID, answer); err != nil {
+		return map[string]any{"toast": map[string]any{"type": "error", "content": "提交失败：" + err.Error()}}
+	}
+	return map[string]any{
+		"toast": map[string]any{"type": "info", "content": "正在提交选择…"},
+		"card":  map[string]any{"type": "raw", "data": feishu.BuildAnsweredFormCard()},
+	}
+}
+
+func answeredPermissionCard(reply string) string {
+	labels := map[string]string{"once": "Allowed (once)", "always": "Always allowed", "reject": "Rejected"}
+	label := labels[reply]
+	rejected := reply == "reject"
+	title := "✅ Permission Request Resolved"
+	tmpl := "green"
+	if label != "" {
+		if rejected {
+			title = "❌ Permission: " + label
+			tmpl = "red"
+		} else {
+			title = "✅ Permission: " + label
+		}
+	}
+	content := "**Status:** Already handled in opencode TUI."
+	if label != "" {
+		content = "**Decision:** " + label
+	}
+	b, _ := jsonMarshal(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   map[string]any{"title": map[string]any{"tag": "plain_text", "content": title}, "template": tmpl},
+		"elements": []map[string]any{{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": content}}},
+	})
+	return string(b)
 }
