@@ -91,7 +91,15 @@ jobs:
           GOARM: ${{ matrix.arm }}
         run: |
           set -e
-          sh scripts/patch-sdk-arm.sh
+          # Vendor dependencies so we can patch the upstream arm-overflow bug
+          # locally (modcache may be read-only on runners).
+          go mod vendor
+          F=vendor/github.com/larksuite/oapi-sdk-go/v3/service/drive/v1/api_ext.go
+          if [ -f "$F" ] && grep -q 'math.MaxInt64' "$F"; then
+            sed -i 's/math\.MaxInt64/int(^uint(0) >> 1)/' "$F"
+            if ! grep -q 'math\.' "$F"; then sed -i '/^[[:space:]]*"math"$/d' "$F"; fi
+            echo "patched vendor $F"
+          fi
           TAG="${{ steps.tag.outputs.value }}"
           NAME="opencode-lark-${TAG}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}"
           mkdir -p dist
