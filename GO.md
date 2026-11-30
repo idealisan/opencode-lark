@@ -22,6 +22,19 @@ gofmt -w cmd/ internal/
 
 All builds are static (`CGO_ENABLED=0`). `internal/supervisor` is split into `process_unix.go` (`!windows`) and `process_windows.go` so process management compiles on every target.
 
+## Official Feishu/Lark SDK
+
+QR onboarding and the WebSocket long connection now use the official
+[`github.com/larksuite/oapi-sdk-go/v3`](https://github.com/larksuite/oapi-sdk-go)
+(`registration.RegisterApp` and `ws.Client` + `event/dispatcher`). This removes
+the hand-written protobuf frame codec (`internal/feishu/pb.go`, deleted) and the
+manual device-code polling loop — the SDK handles framing, ping, reconnect and
+event flattening. REST message/card calls and state stores remain in-house.
+
+`scripts/patch-sdk-arm.sh` patches an upstream `math.MaxInt64` overflow in
+`service/drive/v1` so 32-bit `linux/arm` builds work; the release workflow runs
+it before cross-compiling.
+
 ## Protocol compatibility
 
 - opencode v2 API lives under `/api` and uses Basic auth (`OPENCODE_SERVER_USERNAME` / `OPENCODE_SERVER_PASSWORD`).
