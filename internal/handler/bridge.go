@@ -283,7 +283,8 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		} else {
 			s, err := b.gateway.CreateSession(ctx, "Feishu chat "+key)
 			if err != nil {
-				b.log.Error("create session: %v", err)
+				b.log.Error("create session failed (directory=%s, server=%s): %v",
+					b.gateway.Directory(), b.gateway.BaseURL(), err)
 				return err
 			}
 			sessionID = s.ID

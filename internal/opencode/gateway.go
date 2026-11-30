@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -25,6 +26,14 @@ func NewGateway(baseURL, username, password, directory string) *Gateway {
 	if username == "" {
 		username = "opencode"
 	}
+	// The JS gateway uses OPENCODE_CWD || process.cwd(). Our config leaves CWD
+	// empty when OPENCODE_CWD is unset, so fall back to the process directory —
+	// otherwise /api/session gets `directory=` and the server returns 500.
+	if directory == "" {
+		if wd, err := os.Getwd(); err == nil {
+			directory = wd
+		}
+	}
 	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	return &Gateway{
 		baseURL:    strings.TrimRight(baseURL, "/"),
@@ -33,6 +42,9 @@ func NewGateway(baseURL, username, password, directory string) *Gateway {
 		client:     &http.Client{Timeout: 30 * time.Second},
 	}
 }
+
+func (g *Gateway) Directory() string { return g.directory }
+func (g *Gateway) BaseURL() string   { return g.baseURL }
 
 type apiError struct {
 	Status int
