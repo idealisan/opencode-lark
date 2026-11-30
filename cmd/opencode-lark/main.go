@@ -12,6 +12,9 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/term"
+
+	"github.com/idealisan/opencode-lark-go/internal/cli"
 	"github.com/idealisan/opencode-lark-go/internal/config"
 	"github.com/idealisan/opencode-lark-go/internal/feishu"
 	"github.com/idealisan/opencode-lark-go/internal/handler"
@@ -22,6 +25,17 @@ import (
 
 func main() {
 	log := logging.New("opencode-lark")
+	// `init` only configures; it never starts the bridge.
+	for _, arg := range os.Args[1:] {
+		if arg == "init" {
+			if err := cli.RunWizard(context.Background()); err != nil {
+				log.Error("init failed: %v", err)
+				os.Exit(1)
+			}
+			fmt.Println("\n配置完成。启动服务：systemctl --user start opencode-lark")
+			return
+		}
+	}
 	if err := run(log); err != nil {
 		log.Error("fatal: %v", err)
 		os.Exit(1)
@@ -85,6 +99,9 @@ func pickEnv() string {
 }
 
 func run(log *logging.Logger) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// Phase 0: environment and config.
 	if p := pickEnv(); p != "" {
 		if err := loadEnvFile(p); err != nil {
@@ -96,16 +113,28 @@ func run(log *logging.Logger) error {
 		return err
 	}
 	if cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
-		return fmt.Errorf("Feishu credentials missing: set FEISHU_APP_ID / FEISHU_APP_SECRET or run init")
+		// First run: prompt interactively when attached to a terminal.
+		if term.IsTerminal(int(syscall.Stdin)) {
+			if err := cli.RunWizard(ctx); err != nil {
+				return err
+			}
+			if p := pickEnv(); p != "" {
+				_ = loadEnvFile(p)
+			}
+			cfg, err = config.Load("")
+			if err != nil {
+				return err
+			}
+		}
+		if cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
+			return fmt.Errorf("Feishu credentials missing: set FEISHU_APP_ID / FEISHU_APP_SECRET or run init")
+		}
 	}
 	log.Info("platform: %s", cfg.Feishu.Domain)
 
 	// Phase 1: opencode gateway.
 	serverURL := strings.ReplaceAll(cfg.Opencode.URL, "localhost", "127.0.0.1")
 	gateway := opencode.NewGateway(serverURL, cfg.Opencode.Username, cfg.Opencode.Password, cfg.Opencode.CWD)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	if err := gateway.Ping(ctx); err != nil {
 		return fmt.Errorf("cannot reach opencode server at %s: %w (check OPENCODE_SERVER_PASSWORD)", serverURL, err)
 	}

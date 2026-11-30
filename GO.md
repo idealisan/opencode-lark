@@ -49,8 +49,19 @@ internal/session            SQLite 会话映射（modernc/sqlite，纯 Go）
 - 群聊必须 @机器人（`mentions[].id.open_id == botOpenId`），机器人自己的消息忽略
 - SQLite 表 `feishu_sessions` 与旧版字段一致，含 `is_bound` 迁移兼容
 
+## 初始化与启动交互（已完整复刻）
+
+- `opencode-lark init` → 4 步向导，**不启动桥接进程**。
+- 直接启动时若缺少凭据且 attached to TTY，也会自动进入同一个向导。
+- Step 1 平台选择：Feishu（飞书 · 中国版）/ Lark（国际版），默认值从 `FEISHU_DOMAIN` 推断。
+- Step 2 凭据：`1` 扫码自动创建应用（推荐）/ `2` 手动输入。
+  - 扫码走完整 device-code 流程：`init` → `begin` → **终端渲染真实二维码**（`skip2/go-qrcode`）→ 轮询 `poll`；返回 `client_id` / `client_secret`，并按 `tenant_brand` 自动切换到 Lark。
+  - 手动输入用 `x/term` 做掩码密码输入。
+- Step 3 opencode server：URL（可用 `OPENCODE_SERVER_URL`）、Basic auth 密码掩码输入、连通性检查（401 提示重输，其他失败可重试）。
+- Step 4 保存：写入 `~/.config/opencode-lark/.env.<appId>`（权限 0600），字段与 TS 版一致。
+
 ## 状态
 
-核心链路已实现：配置、网关、SSE、Feishu REST、WebSocket 长连接、消息去重、会话映射、流式卡片、优雅退出。
+核心链路已实现：配置、网关、SSE、Feishu REST、WebSocket 长连接、消息去重、会话映射、流式卡片、优雅退出、初始化向导与二维码。
 
 未移植的高级功能（保留在原 TypeScript 实现中，可按需逐步补齐）：命令处理器、表单/问答轮询、子代理卡片、升级重启、心跳与定时任务、Webhook 服务。
