@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/idealisan/opencode-lark-go/internal/opencode"
@@ -54,14 +53,7 @@ func (s *Supervisor) isRunningPID() bool {
 	if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid <= 0 {
 		return false
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	if err := proc.Signal(syscall.Signal(0)); err != nil {
-		return false
-	}
-	return true
+	return processAlive(pid)
 }
 
 // IsRunning reports whether the server process or a reachable endpoint exists.
@@ -83,7 +75,7 @@ func (s *Supervisor) EnsureRunning(ctx context.Context) bool {
 	cmd := exec.CommandContext(context.Background(), s.cfg.Command, s.cfg.Args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	prepareCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		if s.cfg.Log != nil {
 			s.cfg.Log.Error("start opencode server: %v", err)
@@ -148,7 +140,7 @@ func (s *Supervisor) Stop() {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	_ = terminateProcess(cmd)
 	_ = os.Remove(s.cfg.PIDFile)
 	if s.cfg.Log != nil {
 		s.cfg.Log.Info("opencode server stopped (idle)")
