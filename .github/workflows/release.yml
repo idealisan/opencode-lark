@@ -83,9 +83,6 @@ jobs:
             echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Patch SDK for 32-bit targets
-        run: sh scripts/patch-sdk-arm.sh
-
       - name: Build
         env:
           CGO_ENABLED: '0'
@@ -94,6 +91,7 @@ jobs:
           GOARM: ${{ matrix.arm }}
         run: |
           set -e
+          sh scripts/patch-sdk-arm.sh
           TAG="${{ steps.tag.outputs.value }}"
           NAME="opencode-lark-${TAG}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}"
           mkdir -p dist
