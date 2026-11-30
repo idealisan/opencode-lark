@@ -59,11 +59,70 @@ func postRegistration(ctx context.Context, client *http.Client, accountsURL stri
 	return &out, nil
 }
 
+// renderQrSmall renders a QR code with the same palette and quiet zone as
+// qrcode-terminal's small mode, so what the phone scans matches the JS version.
+func renderQrSmall(url string) string {
+	q, err := qrcode.New(url, qrcode.Low)
+	if err != nil {
+		return url + "\n"
+	}
+	bits := q.Bitmap()
+	n := len(bits)
+
+	// qrcode-terminal pads an odd-sized symbol with one white row.
+	odd := n%2 == 1
+	rows := make([][]bool, n)
+	copy(rows, bits)
+	if odd {
+		rows = append(rows, make([]bool, n)) // false = white
+	}
+
+	const (
+		whiteAll   = "█" // both rows white
+		whiteBlack = "▀" // top white, bottom black
+		blackWhite = "▄" // top black, bottom white
+		blackAll   = " " // both rows black
+	)
+
+	var b strings.Builder
+	b.WriteString(strings.Repeat(blackWhite, n+3))
+	b.WriteString("\n")
+	for y := 0; y < n; y += 2 {
+		b.WriteString(whiteAll) // left border
+		for x := 0; x < n; x++ {
+			top, bottom := rows[y][x], rows[y+1][x]
+			switch {
+			case !top && !bottom:
+				b.WriteString(whiteAll)
+			case !top && bottom:
+				b.WriteString(whiteBlack)
+			case top && !bottom:
+				b.WriteString(blackWhite)
+			default:
+				b.WriteString(blackAll)
+			}
+		}
+		b.WriteString(whiteAll) // right border
+		b.WriteString("\n")
+	}
+	if !odd {
+		b.WriteString(strings.Repeat(whiteBlack, n+3))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 // QrRegister runs the device-code flow: init -> begin -> render QR -> poll.
 // onURL is called with the verification URL so the wizard can display it.
-func QrRegister(ctx context.Context, domain types.FeishuDomain, onURL func(string), timeout time.Duration) (*OnboardResult, error) {
+func QrRegister(ctx context.Context, _ types.FeishuDomain, onURL func(string), timeout time.Duration) (*OnboardResult, error) {
 	client := &http.Client{Timeout: 10 * time.Second}
-	accountsURL := feishu.AccountsBase(domain)
+	// The device-code registration always starts on the Feishu accounts host,
+	// exactly like the JS wizard (which calls qrRegister without a domain in
+	// the original flow). The Lark platform is detected during polling via
+	// user_info.tenant_brand and only then do we switch accounts hosts.
+	// Starting on accounts.larksuite.com produces a QR whose user_code is not
+	// accepted by the Lark launcher and shows "link invalid".
+	accountsURL := feishu.AccountsBase(types.DomainFeishu)
 
 	initRes, err := postRegistration(ctx, client, accountsURL, url.Values{"action": {"init"}})
 	if err != nil {
@@ -104,10 +163,11 @@ func QrRegister(ctx context.Context, domain types.FeishuDomain, onURL func(strin
 	if onURL != nil {
 		onURL(qrURL)
 	}
-	// Render a real terminal QR code.
-	if q, err := qrcode.New(qrURL, qrcode.Low); err == nil {
-		fmt.Println(q.ToSmallString(false))
-	}
+	// Render a terminal QR code exactly like qrcode-terminal's `small: true`
+	// mode. The crucial part is the quiet zone: qrcode-terminal adds a border,
+	// while go-qrcode's ToSmallString() does not. Without it phone scanners
+	// can misread the URL and report "link expired".
+	fmt.Print(renderQrSmall(qrURL))
 
 	interval := begin.Interval
 	if interval < 1 {
@@ -142,7 +202,9 @@ func QrRegister(ctx context.Context, domain types.FeishuDomain, onURL func(strin
 			accountsURL = feishu.AccountsBase(types.DomainLark)
 		}
 		if poll.ClientID != "" && poll.ClientSecret != "" {
-			resultDomain := domain
+			// Domain is always determined by the platform's tenant_brand, just
+			// like the JS version — never by the user's Step 1 selection.
+			resultDomain := types.DomainFeishu
 			if poll.UserInfo.TenantBrand == "lark" || switched {
 				resultDomain = types.DomainLark
 			}
