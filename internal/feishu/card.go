@@ -178,12 +178,15 @@ func (c *StreamingCard) buildElements() []map[string]any {
 
 func (c *StreamingCard) content() string {
 	c.mu.Lock()
-	elements := c.buildElements()
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.contentLocked()
+}
+
+func (c *StreamingCard) contentLocked() string {
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"wide_screen_mode": true},
-		"body":   map[string]any{"elements": elements},
+		"body":   map[string]any{"elements": c.buildElements()},
 	}
 	data, _ := json.Marshal(card)
 	return string(data)
@@ -232,7 +235,7 @@ func (c *StreamingCard) sync(force bool) {
 	chatID := c.chatID
 	elements := c.buildElements()
 	count := countTags(elements)
-	content := c.content()
+	content := c.contentLocked()
 	last := c.lastContent
 	c.lastSync = time.Now()
 	registry := c.registry

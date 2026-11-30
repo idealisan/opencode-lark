@@ -1,6 +1,10 @@
 package feishu
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/idealisan/opencode-lark-go/internal/types"
+)
 
 // This file ports the JS card builders (card-builder.ts, form-card.ts,
 // pending-prompt-card.ts, interactive-card-response.ts, subagent-card.ts)
@@ -121,6 +125,84 @@ func BuildPendingResolvedCard(choice string) string {
 		"config":   map[string]any{"wide_screen_mode": true},
 		"header":   header(title, tmpl),
 		"elements": []map[string]any{{"tag": "markdown", "content": textByChoice[choice]}},
+	})
+}
+
+// BuildInteractiveCallbackResponse returns the immediate acknowledgement sent
+// to Feishu while the actual action is processed in the background.
+func BuildInteractiveCallbackResponse(action *types.FeishuCardAction) map[string]any {
+	value := action.Action.Value
+	switch value["action"] {
+	case "pending_prompt":
+		choice := value["choice"]
+		if choice == "" || choice == "steer" {
+			choice = "queue"
+		}
+		label := map[string]string{
+			"queue": "已排队…", "interrupt": "已打断，正在发送…", "cancel": "已取消",
+		}[choice]
+		typ := "success"
+		if choice == "cancel" {
+			typ = "info"
+		}
+		return map[string]any{
+			"toast": map[string]any{"type": typ, "content": label},
+			"card":  map[string]any{"type": "raw", "data": rawCard(BuildPendingResolvedCard(choice))},
+		}
+	case "form_submit":
+		return map[string]any{"toast": map[string]any{"type": "info", "content": "正在提交选择…"}}
+	case "permission_reply":
+		reply := value["reply"]
+		label := map[string]string{
+			"once": "Allowed (once)", "always": "Always allowed", "reject": "Rejected",
+		}[reply]
+		if label == "" {
+			label = reply
+		}
+		typ, icon := "success", "✅"
+		if reply == "reject" {
+			typ, icon = "warning", "❌"
+		}
+		return map[string]any{
+			"toast": map[string]any{"type": typ, "content": icon + " " + label},
+			"card":  map[string]any{"type": "raw", "data": rawCard(buildPermissionResultCard(reply))},
+		}
+	case "opencode_restart":
+		content := "正在重启 opencode 服务…"
+		if value["choice"] == "later" {
+			content = "好的，下一条消息时启动新版本"
+		}
+		return map[string]any{"toast": map[string]any{"type": "info", "content": content}}
+	}
+	return map[string]any{}
+}
+
+func rawCard(card string) map[string]any {
+	var out map[string]any
+	_ = json.Unmarshal([]byte(card), &out)
+	return out
+}
+
+func buildPermissionResultCard(reply string) string {
+	labels := map[string]string{"once": "Allowed (once)", "always": "Always allowed", "reject": "Rejected"}
+	label := labels[reply]
+	rejected := reply == "reject"
+	title, template := "✅ Permission Request Resolved", "green"
+	if label != "" {
+		if rejected {
+			title, template = "❌ Permission: "+label, "red"
+		} else {
+			title = "✅ Permission: " + label
+		}
+	}
+	content := "**Status:** Already handled in opencode TUI."
+	if label != "" {
+		content = "**Decision:** " + label
+	}
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header(title, template),
+		"elements": []map[string]any{{"tag": "div", "text": larkMd(content)}},
 	})
 }
 

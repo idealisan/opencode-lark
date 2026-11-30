@@ -20,9 +20,15 @@ type Gateway struct {
 	authHeader string
 	directory  string
 	client     *http.Client
+	stream     *http.Client
+	log        interface {
+		Debug(string, ...any)
+	}
 }
 
-func NewGateway(baseURL, username, password, directory string) *Gateway {
+func NewGateway(baseURL, username, password, directory string, loggers ...interface {
+	Debug(string, ...any)
+}) *Gateway {
 	if username == "" {
 		username = "opencode"
 	}
@@ -35,12 +41,17 @@ func NewGateway(baseURL, username, password, directory string) *Gateway {
 		}
 	}
 	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
-	return &Gateway{
+	gateway := &Gateway{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		authHeader: auth,
 		directory:  directory,
 		client:     &http.Client{Timeout: 30 * time.Second},
+		stream:     &http.Client{},
 	}
+	if len(loggers) > 0 {
+		gateway.log = loggers[0]
+	}
+	return gateway
 }
 
 func (g *Gateway) Directory() string { return g.directory }
@@ -80,12 +91,18 @@ func (g *Gateway) request(ctx context.Context, method, path string, query url.Va
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
+		if g.log != nil {
+			g.log.Debug("opencode HTTP %s %s failed: %v", method, path, err)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
+	}
+	if g.log != nil {
+		g.log.Debug("opencode HTTP %s %s status=%d bytes=%d", method, path, resp.StatusCode, len(raw))
 	}
 	if resp.StatusCode >= 400 {
 		return nil, &apiError{Status: resp.StatusCode, Body: string(raw)}
@@ -168,12 +185,10 @@ func (g *Gateway) GetSession(ctx context.Context, id string) (*Session, error) {
 }
 
 func (g *Gateway) CreateSession(ctx context.Context, title string) (*Session, error) {
-	// The JS version's install runs as a service whose cwd matches the server,
-	// so `location.directory` is always valid. A standalone Go binary can be
-	// launched from any directory, and an explicit directory the server cannot
-	// resolve makes opencode return 500. Omit `location` entirely and let the
-	// server use its own cwd — verified to work on v2.4.2.
 	body := map[string]any{"title": title}
+	if info, err := os.Stat(g.directory); err == nil && info.IsDir() {
+		body["location"] = map[string]string{"directory": g.directory}
+	}
 	raw, err := g.request(ctx, http.MethodPost, "/api/session", nil, body)
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)

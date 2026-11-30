@@ -24,16 +24,34 @@ func New(client *feishu.Client, log Logger) *Tracker {
 
 // Start adds a Typing reaction after a short delay.
 func (t *Tracker) Start(ctx context.Context, messageID string) {
+	t.mu.Lock()
+	if _, exists := t.reactions[messageID]; exists {
+		t.mu.Unlock()
+		return
+	}
+	t.reactions[messageID] = ""
+	t.mu.Unlock()
+
 	go func() {
 		select {
 		case <-ctx.Done():
+			t.mu.Lock()
+			delete(t.reactions, messageID)
+			t.mu.Unlock()
 			return
 		case <-time.After(800 * time.Millisecond):
 		}
-		_ = t.client.AddReaction(ctx, messageID, "Typing")
+		reactionID, err := t.client.AddReaction(ctx, messageID, "Typing")
 		t.mu.Lock()
-		t.reactions[messageID] = "Typing"
+		if err != nil {
+			delete(t.reactions, messageID)
+		} else {
+			t.reactions[messageID] = reactionID
+		}
 		t.mu.Unlock()
+		if err != nil && t.log != nil {
+			t.log.Warn("add typing reaction: %v", err)
+		}
 	}()
 }
 
@@ -43,7 +61,7 @@ func (t *Tracker) Stop(ctx context.Context, messageID string) {
 	id, ok := t.reactions[messageID]
 	delete(t.reactions, messageID)
 	t.mu.Unlock()
-	if ok {
+	if ok && id != "" {
 		_ = t.client.DeleteReaction(ctx, messageID, id)
 	}
 }

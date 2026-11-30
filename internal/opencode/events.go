@@ -54,7 +54,7 @@ func (g *Gateway) SubscribeEvents(ctx context.Context, lastEventID *string) <-ch
 			if lastEventID != nil && *lastEventID != "" {
 				req.Header.Set("Last-Event-ID", *lastEventID)
 			}
-			resp, err := g.client.Do(req)
+			resp, err := g.stream.Do(req)
 			if err != nil {
 				if !sleepCtx(ctx, backoff) {
 					return

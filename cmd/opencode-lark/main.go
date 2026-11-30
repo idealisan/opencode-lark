@@ -113,7 +113,7 @@ func run(log *logging.Logger) error {
 	log.Info("platform: %s", cfg.Feishu.Domain)
 
 	serverURL := strings.ReplaceAll(cfg.Opencode.URL, "localhost", "127.0.0.1")
-	gateway := opencode.NewGateway(serverURL, cfg.Opencode.Username, cfg.Opencode.Password, cfg.Opencode.CWD)
+	gateway := opencode.NewGateway(serverURL, cfg.Opencode.Username, cfg.Opencode.Password, cfg.Opencode.CWD, log)
 
 	// Phase 1: server supervisor (starts opencode on demand).
 	sup := supervisor.New(supervisor.Config{
@@ -203,10 +203,13 @@ func run(log *logging.Logger) error {
 				act.Action.FormValue = fv
 			}
 		}
-		if result := bridge.HandleCardAction(ctx, act); result != nil {
-			return result
-		}
-		return poller.HandleAction(ctx, act)
+		response := feishu.BuildInteractiveCallbackResponse(act)
+		go func() {
+			if result := bridge.HandleCardAction(ctx, act); result == nil {
+				poller.HandleAction(ctx, act)
+			}
+		}()
+		return response
 	})
 	go func() {
 		if err := ws.Run(ctx); err != nil && ctx.Err() == nil {
@@ -219,7 +222,13 @@ func run(log *logging.Logger) error {
 			bridge.HandleWebhookMessage(c, ev)
 		},
 		func(c context.Context, a *types.FeishuCardAction) map[string]any {
-			return poller.HandleAction(c, a)
+			response := feishu.BuildInteractiveCallbackResponse(a)
+			go func() {
+				if result := bridge.HandleCardAction(ctx, a); result == nil {
+					poller.HandleAction(ctx, a)
+				}
+			}()
+			return response
 		})
 	go func() {
 		if err := hook.Start(ctx); err != nil && ctx.Err() == nil {

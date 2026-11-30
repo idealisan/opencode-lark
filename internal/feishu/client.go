@@ -22,7 +22,10 @@ type Client struct {
 	appSecret string
 	base      string
 	client    *http.Client
-	log       interface{ Warn(string, ...any) }
+	log       interface {
+		Debug(string, ...any)
+		Warn(string, ...any)
+	}
 
 	mu        sync.Mutex
 	token     string
@@ -32,7 +35,10 @@ type Client struct {
 
 type Option func(*Client)
 
-func WithLogger(l interface{ Warn(string, ...any) }) Option {
+func WithLogger(l interface {
+	Debug(string, ...any)
+	Warn(string, ...any)
+}) Option {
 	return func(c *Client) { c.log = l }
 }
 
@@ -59,8 +65,14 @@ type apiResponse struct {
 }
 
 func (c *Client) warn(format string, args ...any) {
-	if c.log != nil {
+	if c != nil && c.log != nil {
 		c.log.Warn(format, args...)
+	}
+}
+
+func (c *Client) debug(format string, args ...any) {
+	if c != nil && c.log != nil {
+		c.log.Debug(format, args...)
 	}
 }
 
@@ -103,6 +115,9 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("Feishu token API: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var out apiResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -158,6 +173,10 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		if err != nil {
 			return nil, err
 		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("Feishu API %s %s: HTTP %d: %s",
+				method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
 		var out apiResponse
 		if err := json.Unmarshal(raw, &out); err != nil {
 			return nil, err
@@ -171,6 +190,7 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		}
 		if out.Code != 0 {
 			c.warn("feishu api %s %s: code=%d msg=%s", method, path, out.Code, out.Msg)
+			return nil, fmt.Errorf("Feishu API %s %s: code=%d msg=%s", method, path, out.Code, out.Msg)
 		}
 		return &out, nil
 	}
@@ -228,10 +248,22 @@ func (c *Client) UpdateMessage(ctx context.Context, messageID, content string) e
 	return err
 }
 
-func (c *Client) AddReaction(ctx context.Context, messageID, emoji string) error {
-	_, err := c.request(ctx, http.MethodPost, "/im/v1/messages/"+url.PathEscape(messageID)+"/reactions", nil,
+func (c *Client) AddReaction(ctx context.Context, messageID, emoji string) (string, error) {
+	out, err := c.request(ctx, http.MethodPost, "/im/v1/messages/"+url.PathEscape(messageID)+"/reactions", nil,
 		map[string]any{"reaction_type": map[string]string{"emoji_type": emoji}})
-	return err
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		ReactionID string `json:"reaction_id"`
+	}
+	if err := json.Unmarshal(out.Data, &data); err != nil {
+		return "", err
+	}
+	if data.ReactionID == "" {
+		return "", fmt.Errorf("Feishu add reaction: missing reaction_id")
+	}
+	return data.ReactionID, nil
 }
 
 func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID string) error {
@@ -315,11 +347,21 @@ func (c *Client) UploadImage(ctx context.Context, name string, data []byte, imag
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	var out apiResponse
-	json.Unmarshal(raw, &out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || out.Code != 0 {
+		return "", fmt.Errorf("Feishu upload image: HTTP %d code=%d msg=%s", resp.StatusCode, out.Code, out.Msg)
+	}
 	var d struct {
 		ImageKey string `json:"image_key"`
 	}
-	json.Unmarshal(out.Data, &d)
+	if err := json.Unmarshal(out.Data, &d); err != nil {
+		return "", err
+	}
+	if d.ImageKey == "" {
+		return "", fmt.Errorf("Feishu upload image: missing image_key")
+	}
 	return d.ImageKey, nil
 }
 
@@ -355,11 +397,21 @@ func (c *Client) UploadFile(ctx context.Context, name string, data []byte, fileT
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	var out apiResponse
-	json.Unmarshal(raw, &out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || out.Code != 0 {
+		return "", fmt.Errorf("Feishu upload file: HTTP %d code=%d msg=%s", resp.StatusCode, out.Code, out.Msg)
+	}
 	var d struct {
 		FileKey string `json:"file_key"`
 	}
-	json.Unmarshal(out.Data, &d)
+	if err := json.Unmarshal(out.Data, &d); err != nil {
+		return "", err
+	}
+	if d.FileKey == "" {
+		return "", fmt.Errorf("Feishu upload file: missing file_key")
+	}
 	return d.FileKey, nil
 }
 

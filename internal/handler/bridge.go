@@ -103,16 +103,25 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 		if cmd == "" {
 			return nil
 		}
+		if isNewCommand(cmd) {
+			reply := b.createAndBindSession(ctx, action.OpenChatID, action.OpenChatID)
+			if reply != "" {
+				b.sendText(action.OpenChatID, reply)
+			}
+			return nil
+		}
 		reply, handled := b.commands.Handle(&command.Context{
 			Ctx: ctx, ChatID: action.OpenChatID, Text: cmd, Gateway: b.gateway, Log: b.log,
 		})
 		if !handled {
 			return nil
 		}
-		return map[string]any{
-			"toast": map[string]any{"type": "success", "content": "已执行 " + cmd},
-			"card":  map[string]any{"type": "raw", "data": feishu.BuildResponseCard(reply)},
+		if strings.TrimSpace(cmd) == "/help" {
+			_, _ = b.client.SendMessage(ctx, action.OpenChatID, "interactive", feishu.BuildHelpCard())
+		} else if reply != "" {
+			b.sendText(action.OpenChatID, reply)
 		}
+		return nil
 	case "pending_prompt":
 		choice := value["choice"]
 		id := value["pendingId"]
@@ -197,9 +206,21 @@ func (b *Bridge) Run(ctx context.Context, events <-chan opencode.Event) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case ev := <-events:
+		case ev, ok := <-events:
+			if !ok {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("opencode event stream stopped")
+			}
 			b.onEvent(ev)
-		case wsEv := <-b.ws.Events():
+		case wsEv, ok := <-b.ws.Events():
+			if !ok {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("Feishu websocket event stream stopped")
+			}
 			switch wsEv.Type {
 			case "im.message.receive_v1":
 				if ev := feishu.NormalizeMessage(wsEv.Body); ev != nil {
@@ -238,6 +259,7 @@ func (b *Bridge) onEvent(ev opencode.Event) {
 }
 
 func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
+	b.log.Debug("received Lark message id=%s chat=%s type=%s", ev.MessageID, ev.ChatID, ev.Message.MessageType)
 	if ev.Sender.SenderType == "app" {
 		return
 	}
@@ -310,6 +332,8 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	key := feishuKey(ev)
 
 	if sessionID == "" || files != nil {
+		b.log.Debug("debouncing Lark message id=%s key=%s", ev.MessageID, key)
+		b.progress.Start(ctx, ev.MessageID)
 		b.debounce.Add(key, debounce.Item{Text: text, Files: files, Msg: ev})
 		return
 	}
@@ -342,14 +366,10 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		sessionID = mapping.SessionID
 		_ = b.store.Touch(key)
 	} else {
-		// Prefer any session already on the server. Listing without a directory
-		// filter (like JS listAllSessions) finds sessions started from the TUI
-		// or another cwd — filtering by our own cwd can hide them and force a
-		// createSession that the server rejects with 500.
+		// Reuse only a root session for the configured working directory. Using
+		// an arbitrary session from another project leaks unrelated context and
+		// makes commands run in the wrong directory.
 		sessions, err := b.gateway.ListSessions(ctx, "null")
-		if err != nil || len(sessions) == 0 {
-			sessions, err = b.gateway.ListAllSessions(ctx)
-		}
 		if err == nil && len(sessions) > 0 {
 			sessionID = sessions[0].ID
 			b.log.Info("reusing existing opencode session %s", sessionID)
@@ -469,6 +489,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	if b.sup != nil {
 		b.sup.Touch()
 	}
+	b.log.Info("sending Lark message %s to opencode session %s", ev.MessageID, sessionID)
 	err = b.gateway.SendPrompt(ctx, sessionID, text, files)
 	if err != nil {
 		b.log.Error("send prompt: %v", err)
@@ -513,6 +534,13 @@ func (b *Bridge) sendText(chatID, text string) {
 }
 
 func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent, text, sessionID string) {
+	if isNewCommand(text) {
+		reply := b.createAndBindSession(ctx, feishuKey(ev), ev.ChatID)
+		if reply != "" {
+			b.sendText(ev.ChatID, reply)
+		}
+		return
+	}
 	reply, handled := b.commands.Handle(&command.Context{
 		Ctx: ctx, ChatID: ev.ChatID, SessionID: sessionID, Text: text, Gateway: b.gateway, Log: b.log,
 	})
@@ -530,6 +558,41 @@ func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent
 			b.replyMode.Set(ev.ChatID, parts[1] == "简洁")
 		}
 	}
+}
+
+func isNewCommand(text string) bool {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "/new", "/新建", "/clear":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *Bridge) createAndBindSession(ctx context.Context, key, chatID string) string {
+	s, err := b.gateway.CreateSession(ctx, "Feishu chat "+key)
+	if err != nil {
+		b.log.Error("create session: %v", err)
+		return "新建会话失败：" + err.Error()
+	}
+	now := time.Now().UnixMilli()
+	if err := b.store.Upsert(types.SessionMapping{
+		FeishuKey: key, SessionID: s.ID, Agent: s.Agent,
+		CreatedAt: now, LastActive: now, IsBound: true,
+	}); err != nil {
+		b.log.Error("bind new session: %v", err)
+		return "绑定新会话失败：" + err.Error()
+	}
+	b.mu.Lock()
+	b.chatSession[chatID] = s.ID
+	b.mu.Unlock()
+	b.proc.Own(s.ID)
+	b.log.Info("bound Lark chat %s to new opencode session %s", key, s.ID)
+	return "已新建并连接会话：" + s.ID
 }
 
 func feishuKey(ev *types.FeishuMessageEvent) string {

@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/larksuite/oapi-sdk-go/v3/ws"
 
@@ -54,6 +55,8 @@ type WSClient struct {
 	dispatcher  *dispatcher.EventDispatcher
 
 	mu        sync.Mutex
+	writeMu   sync.Mutex
+	stopOnce  sync.Once
 	serviceID int32
 	fragments map[string]*fragment
 	pingEvery time.Duration
@@ -76,7 +79,9 @@ func NewWSClient(c *Client) *WSClient {
 
 func (w *WSClient) Events() <-chan WSEvent       { return w.events }
 func (w *WSClient) SetCardHandler(h CardHandler) { w.cardHandler = h }
-func (w *WSClient) Close()                       { close(w.stop) }
+func (w *WSClient) Close() {
+	w.stopOnce.Do(func() { close(w.stop) })
+}
 
 // buildDispatcher wires the SDK dispatcher for message events, plus no-op
 // handlers for subscribed-but-unused events (avoids "not found handler").
@@ -145,6 +150,33 @@ func (w *WSClient) buildDispatcher() {
 		}
 		return nil
 	})
+	eh.OnP2CardActionTrigger(func(ctx context.Context, event *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
+		response := &larkcallback.CardActionTriggerResponse{}
+		if event == nil || event.Event == nil || w.cardHandler == nil {
+			return response, nil
+		}
+		w.client.debug("received Feishu card action via event frame")
+		raw, err := json.Marshal(event.Event)
+		if err != nil {
+			return response, err
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return response, err
+		}
+		result := w.cardHandler(body)
+		if len(result) == 0 {
+			return response, nil
+		}
+		encoded, err := json.Marshal(result)
+		if err != nil {
+			return response, err
+		}
+		if err := json.Unmarshal(encoded, response); err != nil {
+			return response, err
+		}
+		return response, nil
+	})
 	w.dispatcher = eh
 }
 
@@ -171,6 +203,9 @@ func (w *WSClient) endpoint(ctx context.Context) (string, wsClientConfig, error)
 	var out wsEndpointResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", wsClientConfig{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", wsClientConfig{}, fmt.Errorf("ws endpoint: HTTP %d code=%d", resp.StatusCode, out.Code)
 	}
 	if out.Code != 0 || out.Data.URL == "" {
 		return "", wsClientConfig{}, fmt.Errorf("ws endpoint: code=%d", out.Code)
@@ -214,6 +249,7 @@ func (w *WSClient) Run(ctx context.Context) error {
 		}
 		u, cfg, err := w.endpoint(ctx)
 		if err != nil {
+			w.client.warn("feishu websocket endpoint: %v", err)
 			select {
 			case <-ctx.Done():
 				return nil
@@ -231,6 +267,7 @@ func (w *WSClient) Run(ctx context.Context) error {
 		}
 		conn, _, err := websocket.DefaultDialer.DialContext(ctx, u, nil)
 		if err != nil {
+			w.client.warn("feishu websocket dial: %v", err)
 			select {
 			case <-ctx.Done():
 				return nil
@@ -241,7 +278,10 @@ func (w *WSClient) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		_ = w.readLoop(ctx, conn)
+		w.client.debug("Feishu websocket connected")
+		if err := w.readLoop(ctx, conn); err != nil && ctx.Err() == nil {
+			w.client.warn("feishu websocket disconnected: %v", err)
+		}
 		conn.Close()
 		if ctx.Err() != nil {
 			return nil
@@ -272,7 +312,7 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			case <-done:
 				return
 			case <-ticker.C:
-				if err := conn.WriteMessage(websocket.BinaryMessage, w.pingFrame()); err != nil {
+				if err := w.writeBinary(conn, w.pingFrame()); err != nil {
 					return
 				}
 			}
@@ -287,9 +327,12 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		}
 		var frame ws.Frame
 		if err := frame.Unmarshal(data); err != nil {
+			w.client.warn("Feishu websocket frame decode failed: bytes=%d err=%v", len(data), err)
 			continue
 		}
 		typ := headerVal(frame.Headers, "type")
+		w.client.debug("Feishu websocket frame type=%s bytes=%d payload=%d seq=%d service=%d method=%d",
+			typ, len(data), len(frame.Payload), frame.SeqID, frame.Service, frame.Method)
 		switch typ {
 		case "pong":
 			var cfg wsClientConfig
@@ -305,7 +348,6 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		// Reassemble fragmented frames.
 		payload, complete := w.reassemble(&frame)
 		if payload == nil {
-			w.ack(conn, &frame, nil)
 			continue
 		}
 		var result map[string]any
@@ -316,9 +358,11 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			w.ack(conn, &frame, result)
 		}
 		if typ == "event" {
+			w.client.debug("Feishu event raw headers=%+v payload=%s", frame.Headers, string(payload))
 			if _, err := w.dispatcher.Do(ctx, payload); err != nil {
-				// dispatcher logs internally; keep the connection alive
-				_ = err
+				w.client.warn("Feishu event dispatch failed: %v", err)
+			} else {
+				w.client.debug("received Feishu event frame")
 			}
 		}
 	}
@@ -379,29 +423,44 @@ func (w *WSClient) ack(conn *websocket.Conn, frame *ws.Frame, result map[string]
 		Payload: data, LogIDNew: frame.LogIDNew,
 	}
 	b, _ := resp.Marshal()
-	_ = conn.WriteMessage(websocket.BinaryMessage, b)
+	_ = w.writeBinary(conn, b)
 }
 
 func b64encode(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
+func (w *WSClient) writeBinary(conn *websocket.Conn, data []byte) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return conn.WriteMessage(websocket.BinaryMessage, data)
+}
+
 func (w *WSClient) handleCard(payload []byte) map[string]any {
-	var ev struct {
+	var envelope struct {
+		Event    map[string]any `json:"event"`
 		Action   map[string]any `json:"action"`
 		Operator map[string]any `json:"operator"`
 		Context  map[string]any `json:"context"`
 	}
-	if err := json.Unmarshal(payload, &ev); err != nil || w.cardHandler == nil {
+	if err := json.Unmarshal(payload, &envelope); err != nil || w.cardHandler == nil {
 		return nil
 	}
+	w.client.debug("received Feishu card action via card frame")
+	source := map[string]any{
+		"action": envelope.Action, "operator": envelope.Operator, "context": envelope.Context,
+	}
+	if envelope.Event != nil {
+		source = envelope.Event
+	}
 	body := map[string]any{}
-	if ev.Action != nil {
-		body["action"] = ev.Action
+	if action, ok := source["action"].(map[string]any); ok {
+		body["action"] = action
 	}
-	if ev.Operator != nil {
-		body["operator"] = ev.Operator
+	if operator, ok := source["operator"].(map[string]any); ok {
+		body["operator"] = operator
 	}
-	if ev.Context != nil {
-		body["context"] = ev.Context
+	if cardContext, ok := source["context"].(map[string]any); ok {
+		body["context"] = cardContext
 	}
 	return w.cardHandler(body)
 }
