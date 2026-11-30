@@ -452,6 +452,28 @@ func BuildThinkingCard(variants []string, current, menuID, notice string) string
 
 // BuildSubAgentCard shows the transcript of a child (sub-agent) session.
 // Like the JS builder it prefixes the supplied description with a 🔍 badge.
+// BuildSessionConnectedCard is the result shown in-place on the session picker
+// after /connect, so the bound session is unmistakable (a toast is too easy to
+// miss).
+func BuildSessionConnectedCard(sessionID, title, directory string) string {
+	elements := []map[string]any{
+		markdown(fmt.Sprintf("✅ 已连接会话：`%s`", sessionID)),
+	}
+	if title != "" {
+		elements = append(elements, markdown("**标题：** "+title))
+	}
+	if directory != "" {
+		elements = append(elements, markdown("**目录：** `"+directory+"`"))
+	}
+	elements = append(elements, actions(button("🔄 重新选择", "default",
+		map[string]any{"action": "session_connect", "menu": "help", "command": "/sessions"})))
+	return cardJSON(map[string]any{
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   header("🔗 会话已连接", "green"),
+		"elements": elements,
+	})
+}
+
 func BuildSubAgentCard(title, content string) string {
 	return cardJSON(map[string]any{
 		"config":   map[string]any{"wide_screen_mode": true},

@@ -15,7 +15,7 @@
 
 ## 下载
 
-从 [最新 Release](https://github.com/idealisan/opencode-lark/releases/tag/v0.6.0) 获取预编译二进制：
+从 [最新 Release](https://github.com/idealisan/opencode-lark/releases/latest) 获取预编译二进制：
 
 | 系统 | amd64 | arm64 | armv7 |
 |------|-------|-------|-------|
@@ -24,6 +24,22 @@
 | Linux | ✅ | ✅ | ✅ |
 
 每个二进制都有 `.sha256` 校验文件。Release 里也提供 JS 源码包，但本分支文档只讲 Go 版。
+
+## 一键安装（Linux / macOS）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.sh | bash
+```
+
+安装脚本会从 GitHub Releases 下载对应平台的静态二进制、运行 `opencode-lark init`，并安装 systemd **用户**服务。桥接本身不需要 Bun / Node.js。常用变量：
+
+| 变量 | 用途 |
+|------|------|
+| `OPENCODE_LARK_VERSION` | Release 版本（默认 `v0.6.11`；`latest` 通过 GitHub API 解析） |
+| `OPENCODE_LARK_NO_SERVICE=1` | 不安装 systemd 服务（手动运行二进制） |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `OPENCODE_SERVER_PASSWORD` | 非交互式配置 |
+
+后续更新：`bash ~/opencode-lark/install.sh update`。
 
 ## 从源码构建
 
@@ -91,8 +107,10 @@ opencode-feishu.json
 | `OPENCODE_SERVER_PASSWORD` | 空 | Basic auth 密码（opencode v2 必需） |
 | `OPENCODE_CWD` | 当前目录 | 会话发现目录 |
 | `OPENCODE_LARK_CONFIG_DIR` | `~/.config/opencode-lark` | 配置目录覆盖 |
+| `OPENCODE_LARK_ACCOUNT` | — | 多个 `.env.*` 时按 app ID 指定账号 |
 | `OPENCODE_FEISHU_PORT` | `3000` | Webhook 端口别名 |
-| `FEISHU_WEBHOOK_PORT` | — | Webhook 端口（覆盖上面的别名） |
+| `FEISHU_WEBHOOK_PORT` | `3000` | Webhook 端口（覆盖上面的别名） |
+| `messageDebounceMs`（配置文件） | `0` | 在该窗口内合并连续消息；`0` 表示关闭防抖 |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | text | `json` 输出结构化日志 |
 
@@ -102,12 +120,12 @@ opencode-feishu.json
 
 | 命令 | 作用 |
 |------|------|
-| `/help` | 帮助，并列出 `/api/command` 里的 opencode 命令 |
+| `/help` / `/帮助` | 帮助，并列出 `/api/command` 里的 opencode 命令 |
 | `/new` | 新建会话 |
-| `/abort` | 中断当前执行 |
-| `/compact` | 压缩上下文 |
+| `/abort` / `/中断` | 中断当前执行 |
+| `/compact` / `/压缩` | 压缩上下文 |
 | `/状态` / `/status` | 会话状态与历史消息数 |
-| `/模型` / `/model` | 列出/切换模型 |
+| `/模型` / `/model` / `/models` | 列出/切换模型 |
 | `/agent` | 列出/切换 agent |
 | `/回复` | 切换简洁/完整回复模式 |
 | `/项目` | 显示项目目录 |
@@ -174,4 +192,6 @@ go build ./...                # 编译所有包（不运行）
 - 桥接器需要可访问的 opencode 服务；配置后 `supervisor` 可以帮你拉起。
 - 群消息只有在 @机器人时才会处理。
 - 卡片上限 180 个元素，超长回复会自动续到新卡片。
+- `defaultAgent`、`feishu.encryptKey` 仅解析未消费（兼容旧配置）：切换 agent 请用 `/agent`；事件加密尚未实现，建议用长连接模式。`progress.debounceMs`（默认 800 毫秒）控制 "Typing" 表情出现的延迟；`maxDebounceMs` 未使用。
+- 关闭时只有在没有活跃会话的情况下才会停止 opencode server；未关闭的卡片会保存，下次启动标记为“已中断”。第二次 `SIGINT` / `SIGTERM` 强制立即退出。
 - 本分支文档只覆盖 Go 版；TypeScript 实现在 `main` 分支。

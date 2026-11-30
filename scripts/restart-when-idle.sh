@@ -6,7 +6,7 @@
 #   scripts/restart-when-idle.sh [session_id]
 #
 # Environment:
-#   OPENCODE_SERVER_URL       default http://127.0.0.1:5096
+#   OPENCODE_SERVER_URL       default http://127.0.0.1:4096
 #   OPENCODE_SERVER_PASSWORD  Basic-auth password (default: opencode)
 #   OPENCODE_SERVER_USERNAME  Basic-auth username (default: opencode)
 #
@@ -15,7 +15,7 @@
 
 set -e
 
-URL="${OPENCODE_SERVER_URL:-http://127.0.0.1:5096}"
+URL="${OPENCODE_SERVER_URL:-http://127.0.0.1:4096}"
 USER_NAME="${OPENCODE_SERVER_USERNAME:-opencode}"
 PASSWORD="${OPENCODE_SERVER_PASSWORD:-}"
 SESSION="${1:-}"

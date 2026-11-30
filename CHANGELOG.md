@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.6.12 (2026-11-30)
+
+### Fixed
+- **Webhook 链路**：异步处理改用 `context.WithoutCancel`（原来 handler 返回后 ctx 立即取消，导致群消息/媒体/会话创建的 HTTP 调用全部失败）；token 校验兼容 body/header/query 三种位置并复原请求体（原来 challenge 与 v2 事件会 401/400）；过滤机器人自身消息防回环；类型断言加 comma-ok 防畸形事件 panic。
+- **agent 切换**：`AgentInfo` 补 `id` 字段，`/模式` 与 `/agent` 列出 id 并按 id 切换（原来用 display name "Build" 调用 API 必失败），同时接受 name 输入。
+- **群聊卡片按钮**：卡片回调用 `cardKey` 解析正确的 feishu key（`chatID:rootID`），原来群内点"连接会话/模型/思考"写入裸 chatID 导致按钮无效。
+- **404 自愈**：重试前清理 `lastText`（原来旧答案残留造成拼接/重复），且只复用标题属于本聊天的 session（原来会接到别人的会话串话）。
+- **群聊上下文**：新增 `GetMessage`，按 `parent_id` 把被引消息作为 `> 引用` 块前置到 prompt（原来回复"改一下这个"模型看不到被引内容）；新增 `GetUserInfo` 带 10 分钟缓存，`larkTag` 按 mentions→API→open_id 回退（原来群聊显示 `ou_xxx`）。
+- **媒体链路**：下载改为读 max+1 字节正确检测 50MB 超限（原来静默截断落盘损坏文件）；图片按魔数嗅探扩展名（原来存成 .bin 模型看不到图）；文件名净化/限长；出站路径用 `EvalSymlinks` + 分隔符边界防逃逸，>20MB 跳过。
+- **飞书限流**：识别 429/99991400，按 `Retry-After` 或指数退避重试（≤3 次），原来卡片 PATCH 遇限流直接停更。
+- **会话连接结果卡**：`/connect` 成功后卡片原地更新为「🔗 会话已连接」并显示 session ID/标题/目录（原来是易错过的 toast，或无反馈）。
+- **防抖/配置**：`progress.debounceMs` 现在控制 Typing 表情延迟（默认 800ms）；`messageDebounceMs` 默认 0（关闭，与 JS 一致）。
+- **安装器 Go 化**：`install.sh` 不再依赖 Bun，改为从 GitHub Releases 下载静态二进制（校验 sha256、失败回退 `go build`），systemd `ExecStart` 指向二进制；默认 clone 的仓库改为 `idealisan/opencode-lark` 的 `go` 分支。
+- **端口/关闭/校验**：示例与 `restart-when-idle.sh` 的 5096 改为 4096，未配置 server.args 时从 URL 解析端口；优雅关闭先看活跃会话再决定是否停 server，第二次信号强退；补齐 env 覆盖与配置 Validate()；多账号非交互支持 `OPENCODE_LARK_ACCOUNT`。
+- **文档/CI**：README 中英双语改 `releases/latest`、补命令别名与配置项；GO.md 修正过时描述；CI 新增 Go build/vet/test job。
+
+### Note
+- `defaultAgent`、`feishu.encryptKey`、`progress.maxDebounceMs` 仍是兼容字段，已解析但未消费；事件加密建议用长连接模式代替。
+
 ## 0.6.11 (2026-11-30)
 
 ### Fixed

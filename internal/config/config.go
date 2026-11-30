@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -86,6 +87,52 @@ func envInt(name string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// serverPortFromURL returns the explicit port of the opencode server URL. It
+// returns "" when the URL has no port (the caller then falls back to 4096).
+func serverPortFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return ""
+}
+
+// Validate checks the loaded configuration for values that would otherwise
+// fail much later (or silently misbehave) at runtime.
+func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("config is nil")
+	}
+	if strings.TrimSpace(c.Feishu.AppID) == "" {
+		return fmt.Errorf("feishu.appId is required (set FEISHU_APP_ID or run init)")
+	}
+	if strings.TrimSpace(c.Feishu.AppSecret) == "" {
+		return fmt.Errorf("feishu.appSecret is required (set FEISHU_APP_SECRET or run init)")
+	}
+	if c.Feishu.WebhookPort <= 0 || c.Feishu.WebhookPort > 65535 {
+		return fmt.Errorf("feishu.webhookPort out of range (1-65535): %d", c.Feishu.WebhookPort)
+	}
+	if c.MessageDebounceMs < 0 {
+		return fmt.Errorf("messageDebounceMs must be >= 0, got %d", c.MessageDebounceMs)
+	}
+	if c.Opencode == nil {
+		return fmt.Errorf("opencode config is required")
+	}
+	if strings.TrimSpace(c.Opencode.URL) == "" {
+		return fmt.Errorf("opencode.url is required")
+	}
+	if c.Opencode.Server == nil {
+		return fmt.Errorf("opencode.server is required")
+	}
+	return nil
 }
 
 // ConfigDir mirrors the JS env-loader: ~/.config/opencode-lark.
@@ -228,6 +275,11 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
 	}
+	// An explicit `"opencode": null` in the file would otherwise wipe the
+	// defaults and panic below.
+	if cfg.Opencode == nil {
+		cfg.Opencode = defaultConfig().Opencode
+	}
 
 	// Env overrides file values when present.
 	if v := os.Getenv("FEISHU_APP_ID"); v != "" {
@@ -236,8 +288,22 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("FEISHU_APP_SECRET"); v != "" {
 		cfg.Feishu.AppSecret = v
 	}
+	if v := os.Getenv("FEISHU_VERIFICATION_TOKEN"); v != "" {
+		cfg.Feishu.VerificationToken = v
+	}
+	if v := os.Getenv("FEISHU_ENCRYPT_KEY"); v != "" {
+		cfg.Feishu.EncryptKey = v
+	}
+	if v := os.Getenv("FEISHU_WEBHOOK_PORT"); v != "" {
+		if p, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && p > 0 {
+			cfg.Feishu.WebhookPort = p
+		}
+	}
 	if v := os.Getenv("OPENCODE_SERVER_URL"); v != "" {
 		cfg.Opencode.URL = v
+	}
+	if v := os.Getenv("OPENCODE_SERVER_USERNAME"); v != "" {
+		cfg.Opencode.Username = v
 	}
 	if v := os.Getenv("OPENCODE_SERVER_PASSWORD"); v != "" {
 		cfg.Opencode.Password = v
@@ -245,21 +311,41 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("OPENCODE_CWD"); v != "" {
 		cfg.Opencode.CWD = v
 	}
-	if d := strings.ToLower(strings.TrimSpace(env("FEISHU_DOMAIN", ""))); d == "lark" || d == "international" {
+	// Unlike the other overrides, an explicit `feishu` value must be able to
+	// switch a config file that says "lark" back to the domestic endpoints.
+	switch d := strings.ToLower(strings.TrimSpace(os.Getenv("FEISHU_DOMAIN"))); d {
+	case "lark", "international":
 		cfg.Feishu.Domain = types.DomainLark
+	case "feishu", "cn":
+		cfg.Feishu.Domain = types.DomainFeishu
 	}
 
+	// Derive the server's listening port from the URL when no explicit args
+	// were configured — otherwise a config copied from the example (5096)
+	// would start the server on 4096 and ping 5096 forever.
 	if cfg.Opencode.Server == nil {
-		cfg.Opencode.Server = &OpencodeServerConfig{
-			Command: "opencode",
-			Args:    []string{"serve", "--port", "4096", "--hostname", "0.0.0.0"},
+		cfg.Opencode.Server = &OpencodeServerConfig{Command: "opencode"}
+	}
+	if cfg.Opencode.Server.Command == "" {
+		cfg.Opencode.Server.Command = "opencode"
+	}
+	if len(cfg.Opencode.Server.Args) == 0 {
+		port := serverPortFromURL(cfg.Opencode.URL)
+		if port == "" {
+			port = "4096"
 		}
+		cfg.Opencode.Server.Args = []string{"serve", "--port", port, "--hostname", "0.0.0.0"}
 	}
 	if cfg.Progress == nil {
 		cfg.Progress = &ProgressConfig{DebounceMs: 500, MaxDebounceMs: 3000}
 	}
-	if cfg.Feishu.WebhookPort <= 0 {
+	// Only fill in the zero value (unset); a negative value is a config error
+	// and must reach Validate instead of being silently replaced.
+	if cfg.Feishu.WebhookPort == 0 {
 		cfg.Feishu.WebhookPort = 3000
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }

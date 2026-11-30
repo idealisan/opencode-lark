@@ -2,6 +2,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/idealisan/opencode-lark-go/internal/config"
 	"github.com/idealisan/opencode-lark-go/internal/feishu"
@@ -27,8 +30,9 @@ func AttachmentsDir(cfg *config.Config) string {
 
 // ResolveMentions mirrors JS resolveMentionPlaceholders: replace @_user_N
 // placeholders with the mentioned user's name, and strip the bot's own mention.
+// Only placeholders are replaced — whitespace (newlines, indentation, table
+// columns) is left untouched so agent-visible formatting survives.
 func ResolveMentions(text string, mentions []types.FeishuMention, botID string) string {
-	stripped := false
 	for _, m := range mentions {
 		if m.Key == "" {
 			continue
@@ -36,20 +40,10 @@ func ResolveMentions(text string, mentions []types.FeishuMention, botID string) 
 		replacement := "@" + m.Name
 		if m.ID.OpenID == botID {
 			replacement = "" // strip the bot's own @ so the model doesn't see it
-			stripped = true
 		}
 		text = strings.ReplaceAll(text, m.Key, replacement)
 	}
-	if !stripped {
-		return text // preserve newlines/formatting for messages without a bot mention
-	}
-	// Only collapse the extra spaces left by a stripped bot mention — per line,
-	// so multi-line text, code blocks and lists keep their structure.
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		lines[i] = strings.Join(strings.Fields(line), " ")
-	}
-	return strings.Join(lines, "\n")
+	return text
 }
 
 // Prepare converts a Feishu message into prompt text and file:// attachments.
@@ -91,7 +85,11 @@ func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 			return "", nil, err
 		}
 		if filename == "" {
-			filename = key + ".bin"
+			ext := "bin"
+			if typ == "image" {
+				ext = sniffImageExt(data)
+			}
+			filename = key + "." + ext
 		}
 		displayName := filepath.Base(filename)
 		filename = uniqueFilename(displayName)
@@ -165,7 +163,7 @@ func parsePost(ctx context.Context, cfg *config.Config, client *feishu.Client, m
 					dir := AttachmentsDir(cfg)
 					_ = os.MkdirAll(dir, 0o755)
 					if filename == "" {
-						filename = elem.ImageKey + ".png"
+						filename = elem.ImageKey + "." + sniffImageExt(data)
 					}
 					filename = uniqueFilename(filepath.Base(filename))
 					path := filepath.Join(dir, filename)
@@ -192,18 +190,61 @@ func jsonUnmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
+const maxFilenameBytes = 150
+
 // uniqueFilename keeps the original extension/name but prefixes a timestamp
 // and random suffix so two attachments with the same name don't overwrite
-// each other on disk.
+// each other on disk. The name comes from Feishu, so it is sanitized (no
+// control characters or path separators) and capped in length before writing.
 func uniqueFilename(name string) string {
+	name = cleanFilenamePart(name)
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
+	ext = truncateToBytes(ext, 32)
+
+	var suffix string
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand failing is extremely rare; UnixNano still avoids collisions.
-		return fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext)
+		suffix = fmt.Sprintf("_%d", time.Now().UnixNano())
+	} else {
+		suffix = fmt.Sprintf("_%d_%s", time.Now().UnixMilli(), hex.EncodeToString(b[:]))
 	}
-	return fmt.Sprintf("%s_%d_%s%s", stem, time.Now().UnixMilli(), hex.EncodeToString(b[:]), ext)
+	stem = truncateToBytes(stem, maxFilenameBytes-len(ext)-len(suffix))
+	if stem == "" {
+		stem = "attachment"
+	}
+	return stem + suffix + ext
+}
+
+func cleanFilenamePart(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '/' || r == '\\':
+			b.WriteByte('_')
+		case unicode.IsControl(r):
+			// Drop control characters — they make files unreadable/unwritable.
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// truncateToBytes cuts s to at most limit bytes without splitting a rune.
+func truncateToBytes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(s) <= limit {
+		return s
+	}
+	end := limit
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 // ExtractPaths finds local file paths mentioned in agent output.
@@ -217,23 +258,40 @@ func ExtractPaths(text string) []string {
 	return out
 }
 
+const maxOutboundBytes = 20 * 1024 * 1024
+
 // SendOutbound uploads agent-produced files and posts them as Feishu messages.
 func SendOutbound(ctx context.Context, cfg *config.Config, client *feishu.Client, chatID string, paths []string) error {
 	dir, err := filepath.Abs(AttachmentsDir(cfg))
 	if err != nil {
 		return err
 	}
+	// Resolve symlinks once: comparing raw paths lets /attachments-evil/...
+	// through, and a symlink inside the dir could point anywhere on disk.
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil // no attachment directory means nothing valid to send
+	}
+	prefix := resolvedDir + string(os.PathSeparator)
 	for _, p := range paths {
 		abs, err := filepath.Abs(p)
-		if err != nil || !strings.HasPrefix(abs, dir) {
-			continue // path traversal guard
-		}
-		data, err := os.ReadFile(abs)
 		if err != nil {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(abs))
-		name := filepath.Base(abs)
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil || (resolved != resolvedDir && !strings.HasPrefix(resolved, prefix)) {
+			continue // path traversal / symlink escape guard
+		}
+		st, err := os.Stat(resolved)
+		if err != nil || !st.Mode().IsRegular() || st.Size() > maxOutboundBytes {
+			continue
+		}
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(resolved))
+		name := filepath.Base(resolved)
 		if isImage(ext) {
 			key, err := client.UploadImage(ctx, name, data, "message")
 			if err != nil {
@@ -259,4 +317,24 @@ func isImage(ext string) bool {
 		return true
 	}
 	return false
+}
+
+// sniffImageExt detects common image formats from magic bytes. Feishu does not
+// always send a Content-Disposition filename, and opencode decides how to show
+// an attachment from its extension, so a .bin would hide the image from the
+// model even though the bytes are valid.
+func sniffImageExt(data []byte) string {
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "jpg"
+	}
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}) {
+		return "png"
+	}
+	if len(data) >= 3 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' {
+		return "gif"
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "webp"
+	}
+	return "bin"
 }

@@ -1,47 +1,28 @@
 #!/bin/bash
-# OhMyOpenClaw dedicated startup script
-# Launches an independent opencode server on a configurable port and runs the bot
-# Default port is 4097; port 4096 is reserved for development/TUI use
-
+# Start the opencode-lark Go bridge.
+#
+# The bridge's own supervisor starts/stops the opencode server on demand, so
+# there is no external server process to manage here. To use a non-default
+# port, set OPENCODE_SERVER_URL (or OPENCODE_SERVER_PORT for a local server).
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Load env
-set -a && source .env && set +a
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
 
-# Make port configurable via OPENCODE_SERVER_PORT env var (default 4097)
-PORT=${OPENCODE_SERVER_PORT:-4097}
+PORT="${OPENCODE_SERVER_PORT:-4096}"
+export OPENCODE_SERVER_URL="${OPENCODE_SERVER_URL:-http://127.0.0.1:$PORT}"
 
-echo "[start] Starting dedicated opencode server on port $PORT..."
-opencode serve --port $PORT &
-OPENCODE_PID=$!
-echo "[start] opencode server PID: $OPENCODE_PID"
+BIN="$SCRIPT_DIR/opencode-lark"
+if [ ! -x "$BIN" ]; then
+  echo "[start] 找不到 $BIN —— 先运行 make build，或 bash install.sh install" >&2
+  exit 1
+fi
 
-# Wait for server to be ready
-for i in $(seq 1 20); do
-  if curl -s "http://127.0.0.1:$PORT/session/status" > /dev/null 2>&1; then
-    echo "[start] opencode server ready"
-    break
-  fi
-  echo "[start] Waiting for server... ($i/20)"
-  sleep 1
-done
-
-echo "[start] Starting opencode-lark bot..."
-bun run src/index.ts &
-BOT_PID=$!
-echo "[start] bot PID: $BOT_PID"
-
-# Trap signals to clean up both processes
-cleanup() {
-  echo "[start] Shutting down..."
-  kill $BOT_PID 2>/dev/null
-  kill $OPENCODE_PID 2>/dev/null
-  wait
-  echo "[start] Done"
-}
-trap cleanup SIGTERM SIGINT
-
-wait $BOT_PID
-cleanup
+echo "[start] Starting opencode-lark ($BIN) against $OPENCODE_SERVER_URL ..."
+exec "$BIN"

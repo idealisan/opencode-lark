@@ -14,12 +14,19 @@ type Logger interface{ Warn(string, ...any) }
 type Tracker struct {
 	client    *feishu.Client
 	log       Logger
+	debounce  time.Duration
 	mu        sync.Mutex
 	reactions map[string]string
 }
 
-func New(client *feishu.Client, log Logger) *Tracker {
-	return &Tracker{client: client, log: log, reactions: map[string]string{}}
+const defaultDebounce = 800 * time.Millisecond
+
+func New(client *feishu.Client, log Logger, debounceMs ...int) *Tracker {
+	d := defaultDebounce
+	if len(debounceMs) > 0 && debounceMs[0] > 0 {
+		d = time.Duration(debounceMs[0]) * time.Millisecond
+	}
+	return &Tracker{client: client, log: log, debounce: d, reactions: map[string]string{}}
 }
 
 // Start adds a Typing reaction after a short delay.
@@ -39,7 +46,7 @@ func (t *Tracker) Start(ctx context.Context, messageID string) {
 			delete(t.reactions, messageID)
 			t.mu.Unlock()
 			return
-		case <-time.After(800 * time.Millisecond):
+		case <-time.After(t.debounce):
 		}
 		reactionID, err := t.client.AddReaction(ctx, messageID, "Typing")
 		t.mu.Lock()

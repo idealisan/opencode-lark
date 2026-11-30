@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +32,17 @@ type Client struct {
 	token     string
 	expiresAt time.Time
 	refreshMu sync.Mutex
+
+	userMu sync.Mutex
+	users  map[string]cachedUserName
 }
+
+type cachedUserName struct {
+	name      string
+	expiresAt time.Time
+}
+
+const userInfoTTL = 10 * time.Minute
 
 type Option func(*Client)
 
@@ -48,6 +59,7 @@ func NewClient(appID, appSecret string, domain types.FeishuDomain, opts ...Optio
 		appSecret: appSecret,
 		base:      APIBase(domain),
 		client:    &http.Client{Timeout: 15 * time.Second},
+		users:     make(map[string]cachedUserName),
 	}
 	for _, o := range opts {
 		o(c)
@@ -133,9 +145,55 @@ func (c *Client) Token(ctx context.Context) (string, error) {
 	return c.token, nil
 }
 
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// retryAfterDelay parses the Retry-After header (seconds or HTTP-date).
+// A zero duration means "not specified", so the caller falls back to
+// exponential backoff. The cap keeps an unreasonable value from stalling the
+// bridge for a long time.
+func retryAfterDelay(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	const maxDelay = 30 * time.Second
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxDelay {
+			d = maxDelay
+		}
+		return d
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxDelay {
+			d = maxDelay
+		}
+		return d
+	}
+	return 0
+}
+
 // request performs an authenticated API call and returns the raw envelope.
 func (c *Client) request(ctx context.Context, method, path string, query url.Values, body any) (*apiResponse, error) {
-	var attempt int
+	var attempt int      // network errors / token refresh
+	var rateAttempts int // HTTP 429 or Feishu code 99991400
+	const maxRateRetries = 3
 	for {
 		token, err := c.Token(ctx)
 		if err != nil {
@@ -163,7 +221,9 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		if err != nil {
 			if attempt < 2 && isNetworkError(err) {
 				attempt++
-				time.Sleep(time.Duration(300*attempt) * time.Millisecond)
+				if err := sleepContext(ctx, time.Duration(300*attempt)*time.Millisecond); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, err
@@ -173,13 +233,34 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		if err != nil {
 			return nil, err
 		}
+		var out apiResponse
+		parseErr := json.Unmarshal(raw, &out)
+
+		// Streaming cards PATCH every ~350ms and easily hit Feishu's QPS
+		// limits. Retry 429 / 99991400 with Retry-After or exponential backoff.
+		if resp.StatusCode == http.StatusTooManyRequests || (parseErr == nil && out.Code == 99991400) {
+			if rateAttempts >= maxRateRetries {
+				return nil, fmt.Errorf("Feishu API %s %s: rate limited after %d retries (HTTP %d, code=%d msg=%s): %s",
+					method, path, maxRateRetries, resp.StatusCode, out.Code, out.Msg, strings.TrimSpace(string(raw)))
+			}
+			delay := retryAfterDelay(resp.Header.Get("Retry-After"))
+			if delay <= 0 {
+				delay = time.Duration(500*(1<<rateAttempts)) * time.Millisecond
+			}
+			rateAttempts++
+			c.warn("feishu api %s %s: rate limited (HTTP %d code=%d), retry %d/%d in %s",
+				method, path, resp.StatusCode, out.Code, rateAttempts, maxRateRetries, delay)
+			if err := sleepContext(ctx, delay); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return nil, fmt.Errorf("Feishu API %s %s: HTTP %d: %s",
 				method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
 		}
-		var out apiResponse
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, err
+		if parseErr != nil {
+			return nil, parseErr
 		}
 		if out.Code == 99991663 && attempt < 1 {
 			c.mu.Lock()
@@ -288,6 +369,72 @@ func (c *Client) GetChatInfo(ctx context.Context, chatID string) (*ChatInfo, err
 		return nil, err
 	}
 	return &info, nil
+}
+
+// GetMessage fetches a single message by ID, used to include quoted-message
+// context that arrives as a parent/root reference rather than inline text.
+func (c *Client) GetMessage(ctx context.Context, messageID string) (*types.FeishuMessage, error) {
+	out, err := c.request(ctx, http.MethodGet, "/im/v1/messages/"+url.PathEscape(messageID), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var envelope struct {
+		types.FeishuMessage
+		Body struct {
+			Content string `json:"content"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(out.Data, &envelope); err != nil {
+		return nil, err
+	}
+	msg := envelope.FeishuMessage
+	if msg.Content == "" {
+		msg.Content = envelope.Body.Content // some endpoints nest content under body
+	}
+	var body struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(msg.Content), &body) == nil {
+		msg.Text = body.Text
+	}
+	return &msg, nil
+}
+
+// GetUserInfo resolves an open_id to a display name. Results are cached for
+// userInfoTTL to avoid a contact API call for every inbound group message.
+func (c *Client) GetUserInfo(ctx context.Context, openID string) (string, error) {
+	if openID == "" {
+		return "", fmt.Errorf("GetUserInfo: empty open_id")
+	}
+	c.userMu.Lock()
+	if entry, ok := c.users[openID]; ok && time.Now().Before(entry.expiresAt) {
+		name := entry.name
+		c.userMu.Unlock()
+		return name, nil
+	}
+	c.userMu.Unlock()
+
+	q := url.Values{}
+	q.Set("user_id_type", "open_id")
+	out, err := c.request(ctx, http.MethodGet, "/contact/v3/users/"+url.PathEscape(openID), q, nil)
+	if err != nil {
+		return "", err
+	}
+	var d struct {
+		User struct {
+			Name string `json:"name"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(out.Data, &d); err != nil {
+		return "", err
+	}
+	c.userMu.Lock()
+	if c.users == nil {
+		c.users = make(map[string]cachedUserName)
+	}
+	c.users[openID] = cachedUserName{name: d.User.Name, expiresAt: time.Now().Add(userInfoTTL)}
+	c.userMu.Unlock()
+	return d.User.Name, nil
 }
 
 type BotInfo struct {
@@ -445,7 +592,9 @@ func (c *Client) DownloadResource(ctx context.Context, messageID, fileKey, typ s
 		body, _ := io.ReadAll(resp.Body)
 		return nil, "", fmt.Errorf("download resource: HTTP %d: %s", resp.StatusCode, string(body))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	// Read one byte past the limit so callers can detect an oversized
+	// resource instead of silently receiving a truncated file.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, "", err
 	}

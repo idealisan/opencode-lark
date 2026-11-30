@@ -79,6 +79,10 @@ type Bridge struct {
 	activityMu      sync.Mutex
 	sessionActivity map[string]time.Time
 
+	// connectCard holds the in-place result card for the last /connect per chat.
+	connectCardMu sync.Mutex
+	connectCard   map[string]string
+
 	signedMu       sync.Mutex
 	signedSessions map[string]bool
 
@@ -115,11 +119,15 @@ func (e *modelMenuEntry) getCard() string {
 
 func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
 	ws *feishu.WSClient, store *session.Store, registry *feishu.CardRegistry, log Logger, botID string) *Bridge {
+	progressDebounceMs := 0
+	if cfg.Progress != nil {
+		progressDebounceMs = cfg.Progress.DebounceMs
+	}
 	b := &Bridge{
 		cfg: cfg, gateway: gateway, client: client, ws: ws, store: store, registry: registry,
 		proc: streaming.NewProcessor(), log: log, botID: botID,
 		commands:        command.New(log),
-		progress:        progress.New(client, log),
+		progress:        progress.New(client, log, progressDebounceMs),
 		pending:         pending.New(),
 		replyMode:       replymode.New(cfg),
 		welcome:         welcome.New(cfg),
@@ -132,6 +140,7 @@ func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
 		chatSession:     map[string]string{},
 		modelMenus:      map[string]*modelMenuEntry{},
 		sessionActivity: map[string]time.Time{},
+		connectCard:     map[string]string{},
 		signedSessions:  map[string]bool{},
 		cardDedup:       map[string]time.Time{},
 	}
@@ -171,6 +180,17 @@ func (b *Bridge) DedupCardAction(action *types.FeishuCardAction) bool {
 
 // HandleCardAction processes bridge-specific card callbacks (pending prompt
 // choices and sub-agent views). Returns nil when not handled here.
+// cardKey resolves the correct feishu session key for a card callback. A card
+// created by the bridge stores the exact key (chatID for p2p, chatID:rootID for
+// group threads) in its menu entry; use it instead of the bare chatID from the
+// callback context, otherwise group-thread buttons bind the wrong session.
+func (b *Bridge) cardKey(menuID, chatID string) string {
+	if entry := b.menuForAction(menuID, chatID); entry != nil && entry.Key != "" {
+		return entry.Key
+	}
+	return chatID
+}
+
 func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardAction) map[string]any {
 	value := action.Action.Value
 	switch value["action"] {
@@ -180,13 +200,13 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 			return nil
 		}
 		if isNewCommand(cmd) {
-			reply := b.createAndBindSession(ctx, action.OpenChatID, action.OpenChatID)
+			reply := b.createAndBindSession(ctx, b.cardKey(value["menu"], action.OpenChatID), action.OpenChatID)
 			if reply != "" {
 				b.sendText(action.OpenChatID, reply)
 			}
 			return nil
 		}
-		if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+		if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, b.cardKey(value["menu"], action.OpenChatID), action.OpenMessageID, value["menu"], cmd); handled {
 			if reply != "" {
 				b.sendText(action.OpenChatID, reply)
 			}
@@ -230,9 +250,23 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 	case "session_connect":
 		// Card button: re-run the encoded command (project list / connect).
 		if cmd := value["command"]; cmd != "" {
-			if _, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+			if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, b.cardKey(value["menu"], action.OpenChatID), action.OpenMessageID, value["menu"], cmd); handled {
+				// /connect sets an in-place result card — return it first so the
+				// bound session is shown on the card, never just a missable toast.
+				if card := b.takeConnectCard(action.OpenChatID); card != "" {
+					return feishu.CardCallbackResponse(card)
+				}
+				// A navigation command (/sessions <dir>) publishes a card whose
+				// JSON is returned in the callback response.
 				if r := b.menuCardResponse(value["menu"], action.OpenChatID); len(r) > 0 {
 					return r
+				}
+				if reply != "" {
+					typ := "success"
+					if strings.Contains(reply, "失败") || strings.Contains(reply, "不存在") {
+						typ = "error"
+					}
+					return map[string]any{"toast": map[string]any{"type": typ, "content": reply}}
 				}
 			}
 		}
@@ -241,7 +275,7 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 		// Card button: re-run the encoded command (provider / page / switch)
 		// against the existing menu so navigation patches the card in place.
 		if cmd := value["command"]; cmd != "" {
-			if _, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+			if _, handled := b.runExtendedCommand(ctx, action.OpenChatID, b.cardKey(value["menu"], action.OpenChatID), action.OpenMessageID, value["menu"], cmd); handled {
 				if r := b.menuCardResponse(value["menu"], action.OpenChatID); len(r) > 0 {
 					return r
 				}
@@ -251,7 +285,7 @@ func (b *Bridge) HandleCardAction(ctx context.Context, action *types.FeishuCardA
 	case "idle_stop":
 		// The idle-stop card's buttons carry a command like /自动关闭 15.
 		if cmd := value["command"]; cmd != "" {
-			if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, action.OpenChatID, action.OpenMessageID, value["menu"], cmd); handled {
+			if reply, handled := b.runExtendedCommand(ctx, action.OpenChatID, b.cardKey(value["menu"], action.OpenChatID), action.OpenMessageID, value["menu"], cmd); handled {
 				return map[string]any{"toast": map[string]any{"type": "success", "content": reply}}
 			}
 		}
@@ -503,6 +537,18 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 			text += fmt.Sprintf("\n[附件处理失败：%v]", err)
 		}
 	}
+	// A reply to a specific message ("改一下这个" / "按上面那个来") needs the
+	// quoted message's text, otherwise the model sees only the short reply.
+	if ev.ParentID != "" {
+		if quoted, qerr := b.client.GetMessage(ctx, ev.ParentID); qerr == nil && quoted != nil && quoted.Text != "" {
+			q := strings.TrimSpace(quoted.Text)
+			if len([]rune(q)) > 2000 {
+				q = string([]rune(q)[:2000]) + "…"
+			}
+			text = fmt.Sprintf("> %s\n\n%s", strings.ReplaceAll(q, "\n", "\n> "), text)
+		}
+	}
+
 	// Replace @_user_N placeholders with names, strip our own mention.
 	text = media.ResolveMentions(text, ev.Mentions, b.botID)
 
@@ -604,19 +650,20 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 		if err == nil {
 			sessions = rootSessions(sessions)
 		}
-		if err == nil && len(sessions) > 0 {
-			// The API does not guarantee a stable order — use the newest.
-			best := 0
-			for i := 1; i < len(sessions); i++ {
-				if sessions[i].Time.Updated > sessions[best].Time.Updated {
-					best = i
-				}
+		// Only reuse a session that belongs to THIS chat (title "Feishu chat
+		// <key>"). Reusing the most-recently-updated arbitrary session would
+		// bind a brand-new chat to someone else's conversation.
+		var picked *opencode.Session
+		for i := range sessions {
+			if sessions[i].Title == "Feishu chat "+key {
+				cp := sessions[i]
+				picked = &cp
+				break
 			}
-			picked := sessions[best]
+		}
+		if picked != nil {
 			sessionID = picked.ID
-			b.log.Info("reusing existing opencode session %s (updated=%d)", sessionID, picked.Time.Updated)
-			// Mark owned immediately so SessionObserver does not treat this
-			// session as an external TUI session and forward a duplicate reply.
+			b.log.Info("reusing own session %s for %s", sessionID, key)
 			b.proc.Own(sessionID)
 			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
 				Agent: picked.Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true})
@@ -802,6 +849,9 @@ func (b *Bridge) processMessageWithRetry(ctx context.Context, ev *types.FeishuMe
 			card.Close("", "")
 			b.mu.Lock()
 			delete(b.cards, ev.ChatID)
+			// Clear accumulated text so the retry's first delta does not carry
+			// the failed attempt's answer (which would duplicate the reply).
+			delete(b.lastText, sessionID)
 			b.mu.Unlock()
 			return b.processMessageWithRetry(ctx, ev, text, files, true, opCommand...)
 		}
@@ -998,7 +1048,21 @@ func (b *Bridge) cmdConnect(ctx context.Context, chatID, key string, args []stri
 	b.chatSession[chatID] = s.ID
 	b.mu.Unlock()
 	b.proc.Own(s.ID)
+	// Store an in-place result card so the card callback can return it (a toast
+	// is easy to miss — the bound session should be unmistakable on the card).
+	b.connectCardMu.Lock()
+	b.connectCard[chatID] = feishu.BuildSessionConnectedCard(s.ID, s.Title, s.Location.Directory)
+	b.connectCardMu.Unlock()
 	return "已连接会话: " + s.ID, true
+}
+
+// takeConnectCard returns and clears the pending connect result card for a chat.
+func (b *Bridge) takeConnectCard(chatID string) string {
+	b.connectCardMu.Lock()
+	defer b.connectCardMu.Unlock()
+	card := b.connectCard[chatID]
+	delete(b.connectCard, chatID)
+	return card
 }
 
 func (b *Bridge) cmdProject(ctx context.Context, chatID, key string, args []string) (string, bool) {
@@ -1136,9 +1200,13 @@ func (b *Bridge) cmdMode(ctx context.Context, chatID string, args []string) (str
 			return "读取模式失败: " + err.Error(), true
 		}
 		var out strings.Builder
-		out.WriteString("可用模式（发送 /模式 <名称> 切换）:\n")
+		out.WriteString("可用模式（发送 /模式 <id> 切换）:\n")
 		for _, a := range agents {
-			fmt.Fprintf(&out, "- %s %s\n", a.Name, a.Description)
+			id := a.ID
+			if id == "" {
+				id = a.Name // fallback for older servers
+			}
+			fmt.Fprintf(&out, "- %s · %s\n", id, a.Name)
 		}
 		return out.String(), true
 	}
@@ -1148,10 +1216,25 @@ func (b *Bridge) cmdMode(ctx context.Context, chatID string, args []string) (str
 	if sid == "" {
 		return "当前没有会话", true
 	}
-	if err := b.gateway.SwitchAgent(ctx, sid, args[0]); err != nil {
+	// opencode's /api/agent/{id}/... expects the agent's id (e.g. "build"),
+	// not its display name ("Build"). Accept either from the user.
+	target := args[0]
+	if agents, err := b.gateway.ListAgents(ctx); err == nil {
+		for _, a := range agents {
+			if strings.EqualFold(target, a.ID) {
+				target = a.ID
+				break
+			}
+			if strings.EqualFold(target, a.Name) && a.ID != "" {
+				target = a.ID
+				break
+			}
+		}
+	}
+	if err := b.gateway.SwitchAgent(ctx, sid, target); err != nil {
 		return "切换模式失败: " + err.Error(), true
 	}
-	return "已切换模式: " + args[0], true
+	return "已切换模式: " + target, true
 }
 
 func feishuKey(ev *types.FeishuMessageEvent) string {
@@ -1500,6 +1583,13 @@ func (b *Bridge) larkTag(sessionID string, ev *types.FeishuMessageEvent) string 
 		if m.Name != "" && m.ID.OpenID == ev.Sender.SenderID.OpenID {
 			name = m.Name
 			break
+		}
+	}
+	// In group chats Feishu only includes a mention when the bot is @-ed, so
+	// most senders have no name in the event. Fall back to the user API.
+	if name == ev.Sender.SenderID.OpenID && ev.Sender.SenderID.OpenID != "" {
+		if resolved, err := b.client.GetUserInfo(context.Background(), ev.Sender.SenderID.OpenID); err == nil && resolved != "" {
+			name = resolved
 		}
 	}
 	b.signedMu.Lock()

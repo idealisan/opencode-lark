@@ -2,16 +2,21 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/idealisan/opencode-lark-go/internal/logging"
 	"github.com/idealisan/opencode-lark-go/internal/types"
 )
+
+var log = logging.New("webhook")
 
 type MessageHandler func(context.Context, *types.FeishuMessageEvent)
 type CardHandler func(context.Context, *types.FeishuCardAction) map[string]any
@@ -24,6 +29,7 @@ type Server struct {
 	server    *http.Server
 	mu        sync.Mutex
 	seen      map[string]time.Time
+	warnOnce  sync.Once
 }
 
 func New(token string, port int, onMessage MessageHandler, onCard CardHandler) *Server {
@@ -52,37 +58,80 @@ func (s *Server) Start(ctx context.Context) error {
 	return s.server.ListenAndServe()
 }
 
-func (s *Server) verify(r *http.Request) bool {
+// readBody consumes the request body once and restores it, so both verify()
+// and the handler can read it without the second read hitting EOF.
+func readBody(r *http.Request) ([]byte, error) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return raw, nil
+}
+
+// verify checks the Feishu verification token from the header, query string or
+// JSON body. It accepts both v1 (top-level "token") and v2 ("header.token")
+// payloads. raw is the already-read body; verify never consumes r.Body.
+func (s *Server) verify(r *http.Request, raw []byte) bool {
 	if s.token == "" {
+		s.warnOnce.Do(func() {
+			log.Warn("FEISHU_VERIFICATION_TOKEN is not configured — webhook callbacks are unauthenticated (single-machine compatibility)")
+		})
 		return true
 	}
 	token := r.Header.Get("X-Feishu-Verification-Token")
 	if token == "" {
 		token = r.URL.Query().Get("token")
 	}
-	if token == "" {
+	if token == "" && len(raw) > 0 {
 		var body struct {
-			Token string `json:"token"`
+			Token  string `json:"token"`
+			Header struct {
+				Token string `json:"token"`
+			} `json:"header"`
+			Event struct {
+				Header struct {
+					Token string `json:"token"`
+				} `json:"header"`
+			} `json:"event"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		token = body.Token
+		if err := json.Unmarshal(raw, &body); err == nil {
+			token = body.Token
+			if token == "" {
+				token = body.Header.Token
+			}
+			if token == "" {
+				token = body.Event.Header.Token
+			}
+		}
 	}
 	return subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) == 1
 }
 
 func (s *Server) dedup(id string) bool {
+	if id == "" {
+		return true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if last, ok := s.seen[id]; ok && time.Since(last) < 60*time.Second {
+	if last, ok := s.seen[id]; ok && time.Since(last) < 5*time.Minute {
 		return false
 	}
 	s.seen[id] = time.Now()
+	if len(s.seen) > 2000 {
+		for id, t := range s.seen {
+			if time.Since(t) > 5*time.Minute {
+				delete(s.seen, id)
+			}
+		}
+	}
 	return true
 }
 
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
-	if !s.verify(r) {
-		http.Error(w, "invalid token", http.StatusUnauthorized)
+	raw, err := readBody(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	var body struct {
@@ -93,15 +142,19 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		} `json:"header"`
 		Event     map[string]any `json:"event"`
 		Challenge string         `json:"challenge"`
-		Token     string         `json:"token"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// URL verification: echo the challenge before any token check.
 	if body.Challenge != "" {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"challenge": body.Challenge})
+		return
+	}
+	if !s.verify(r, raw) {
+		http.Error(w, "invalid token", http.StatusUnauthorized)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -111,8 +164,15 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.onMessage == nil {
 		return
 	}
-	msg := body.Event["message"].(map[string]any)
+	msg, ok := body.Event["message"].(map[string]any)
+	if !ok || msg == nil {
+		return
+	}
 	sender, _ := body.Event["sender"].(map[string]any)
+	// Ignore messages sent by the app itself, otherwise the bot replies to itself.
+	if senderType, _ := sender["sender_type"].(string); senderType == "app" {
+		return
+	}
 	sid, _ := sender["sender_id"].(map[string]any)
 	str := func(v any) string { x, _ := v.(string); return x }
 	var mentions []types.FeishuMention
@@ -140,16 +200,25 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		Message:  types.FeishuMessage{MessageType: str(msg["message_type"]), Content: str(msg["content"])},
 		Mentions: mentions,
 	}
-	go s.onMessage(r.Context(), ev)
+	// r.Context() is cancelled as soon as this handler returns, but the
+	// message pipeline outlives the request. Detach cancellation while keeping
+	// request-scoped values (context.WithoutCancel requires Go 1.21+).
+	ctx := context.WithoutCancel(r.Context())
+	go s.onMessage(ctx, ev)
 }
 
 func (s *Server) handleCard(w http.ResponseWriter, r *http.Request) {
-	if !s.verify(r) {
+	raw, err := readBody(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !s.verify(r, raw) {
 		http.Error(w, "invalid token", http.StatusUnauthorized)
 		return
 	}
 	var body types.FeishuCardAction
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -157,7 +226,8 @@ func (s *Server) handleCard(w http.ResponseWriter, r *http.Request) {
 	if s.onCard != nil {
 		// Feishu requires a response within 3 seconds.
 		done := make(chan map[string]any, 1)
-		go func() { done <- s.onCard(r.Context(), &body) }()
+		ctx := context.WithoutCancel(r.Context())
+		go func() { done <- s.onCard(ctx, &body) }()
 		select {
 		case result = <-done:
 		case <-time.After(2500 * time.Millisecond):

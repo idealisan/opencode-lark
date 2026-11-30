@@ -37,6 +37,9 @@ type FeishuSenderID struct {
 type FeishuMessage struct {
 	MessageType string `json:"message_type"`
 	Content     string `json:"content"`
+	// Text is a convenience field: GetMessage fills it from the plain text in
+	// Content so callers can render quoted messages without re-parsing JSON.
+	Text string `json:"-"`
 }
 
 type FeishuMention struct {

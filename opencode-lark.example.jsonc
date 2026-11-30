@@ -10,19 +10,24 @@
     // Event subscription verification token (env: FEISHU_VERIFICATION_TOKEN)
     "verificationToken": "${FEISHU_VERIFICATION_TOKEN}",
 
-    // Webhook server listening port (default: 3001)
-    "webhookPort": 3001,
+    // Webhook server listening port (default: 3000)
+    "webhookPort": 3000,
 
-    // Encryption key for events (optional)
+    // Reserved: the Go bridge loads this value but does not decrypt events
+    // yet. Use long connection (recommended) or leave the token unset.
     "encryptKey": "${FEISHU_ENCRYPT_KEY}"
   },
 
-  // Default opencode agent name. This should match an agent configured in your opencode setup.
-  // Common values: "build", "claude", "code" — check your opencode config for available agents.
+  // Reserved for future use: the Go bridge loads this value but does not
+  // apply an agent yet. Use /agent in chat to switch agents.
   "defaultAgent": "build",
 
   // Data directory for SQLite database
   "dataDir": "./data",
+
+  // Merge rapid messages into one prompt within this window (ms).
+  // 0 = disabled (default); a non-zero value delays every message.
+  "messageDebounceMs": 0,
 
   // Append a "[Lark] …" signature to every message forwarded to opencode, so
   // the agent knows the message came from Feishu (and where to put the files
@@ -32,21 +37,22 @@
   // The opencode server the bridge talks to. The bridge starts it when it is
   // needed and stops it when it has been idle for a while.
   "opencode": {
-    "url": "http://127.0.0.1:5096",
+    "url": "http://127.0.0.1:4096",
     "username": "opencode",
     "password": "",
     // "server": {
     //   // The executable that starts the server.
     //   "command": "opencode",
-    //   // Its arguments — derived from the url when omitted.
-    //   "args": ["serve", "--port", "5096", "--hostname", "0.0.0.0"],
+    //   // Its arguments — derived from the `url` port when omitted (4096 here).
+    //   "args": ["serve", "--port", "4096", "--hostname", "0.0.0.0"],
     //   // How long the server may sit idle before it is stopped (ms).
     //   // 0 = never (the default). /自动关闭 changes it at runtime.
     //   "idleTimeoutMs": 1800000
     // }
   },
 
-  // Progress card update debounce configuration
+  // Reserved: progress-card debounce knobs are parsed but not yet consumed;
+  // the "thinking" reaction is fixed at 800ms. No need to tune these.
   "progress": {
     "debounceMs": 500,
     "maxDebounceMs": 3000

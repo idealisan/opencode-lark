@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# opencode-lark installer / updater / remover.
+# opencode-lark installer / updater / remover (Go binary edition).
+#
+# This installs the SINGLE Go binary from GitHub Releases — no Bun / Node.js
+# dependency for the bridge itself. The small repository clone is kept only
+# for the config example, the systemd unit template and the idle-restart
+# helper.
 #
 #   bash install.sh            install everything (also the default)
-#   bash install.sh update     pull the code and restart when the turn is idle
+#   bash install.sh update     re-download the binary and restart when idle
 #   bash install.sh remove     stop and remove the service
 #   bash install.sh help       this list
 #
 # One-liner on a fresh Ubuntu machine:
-#   curl -fsSL https://raw.githubusercontent.com/caishanli/opencode-lark/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.sh | bash
 #
 # Reusing an existing Feishu app (no prompts at all):
 #   FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=xxx OPENCODE_SERVER_PASSWORD=xxx bash install.sh
@@ -15,6 +20,9 @@
 # Environment:
 #   OPENCODE_LARK_DIR          where to clone/install        (default ~/opencode-lark)
 #   OPENCODE_LARK_REPO_URL     git URL to clone from
+#   OPENCODE_LARK_BRANCH       branch to clone               (default go)
+#   OPENCODE_LARK_VERSION      release tag (default v0.6.11; "latest" resolves via GitHub API)
+#   OPENCODE_LARK_RELEASE_REPO release repository (default idealisan/opencode-lark)
 #   OPENCODE_SERVER_URL        server the bridge talks to    (default http://127.0.0.1:4096)
 #   OPENCODE_SERVER_PASSWORD   the server's Basic auth password (prompted if unset)
 #   OPENCODE_LARK_NO_SERVICE=1 do not touch systemd (asks install/update to skip it)
@@ -37,9 +45,14 @@ CONFIG_DIR="$HOME/.config/opencode-lark"
 UNIT_FILE="$HOME/.config/systemd/user/opencode-lark.service"
 STATE_DIR="$HOME/.local/state/opencode-lark"
 REPO=""
+BRIDGE_BIN=""
 SERVER_URL="${OPENCODE_SERVER_URL:-http://127.0.0.1:4096}"
 STARTED_SERVER_PID=""
 REPO_UPDATED=0
+RELEASE_REPO="${OPENCODE_LARK_RELEASE_REPO:-idealisan/opencode-lark}"
+PLATFORM_OS=""
+PLATFORM_ARCH=""
+VERSION=""
 
 cleanup() {
   if [ -n "$STARTED_SERVER_PID" ]; then
@@ -74,8 +87,6 @@ setup_proxy() {
   if [ -n "$PROXY" ]; then
     export HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" ALL_PROXY="$PROXY"
     export http_proxy="$PROXY" https_proxy="$PROXY" all_proxy="$PROXY"
-    # npm/bun look at these as well.
-    export npm_config_proxy="$PROXY" npm_config_https_proxy="$PROXY"
   fi
   proxy_active || return 0
   # The bridge talks to 127.0.0.1 — that must never go through the proxy.
@@ -115,9 +126,9 @@ usage() {
 
 命令:
 
-  install            安装：依赖 + 飞书配置 + systemd 服务 + 开机自启（默认）
+  install            安装：下载 Go 二进制 + 飞书配置 + systemd 服务 + 开机自启（默认）
   config             重新配置飞书应用（换应用 / 换凭据）并重启服务
-  update             拉取最新代码、更新依赖，空闲时重启服务
+  update             更新代码与 Go 二进制，空闲时重启服务
   remove [--purge]   停止并移除服务；--purge 同时删除配置和 data
   help               显示这段说明
 
@@ -224,16 +235,19 @@ ensure_repo() {
   say "克隆 opencode-lark 到 $REPO"
   # HTTPS by default: the repository is public, and SSH would ask for a host
   # key / a key that may not exist, which a piped installer cannot answer.
-  local url="${OPENCODE_LARK_REPO_URL:-https://github.com/caishanli/opencode-lark.git}"
+  # Clone the Go branch: the main branch still ships the Bun-era scripts and
+  # systemd unit, which would overwrite the fixes this installer relies on.
+  local url="${OPENCODE_LARK_REPO_URL:-https://github.com/idealisan/opencode-lark.git}"
+  local branch="${OPENCODE_LARK_BRANCH:-go}"
   case "$url" in
     git@*|ssh://*)
       export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o StrictHostKeyChecking=accept-new}"
       ;;
   esac
-  if ! git clone --depth 1 "$url" "$REPO"; then
-    if [ "$url" != "https://github.com/caishanli/opencode-lark.git" ]; then
-      warn "克隆失败，改用 HTTPS"
-      git clone --depth 1 https://github.com/caishanli/opencode-lark.git "$REPO" ||
+  if ! git clone --depth 1 -b "$branch" "$url" "$REPO"; then
+    if [ "$url" != "https://github.com/idealisan/opencode-lark.git" ]; then
+      warn "克隆失败，改用默认仓库的 $branch 分支"
+      git clone --depth 1 -b "$branch" https://github.com/idealisan/opencode-lark.git "$REPO" ||
         die "克隆失败（检查代理 / 网络）"
     else
       die "克隆失败（检查代理 / 网络）"
@@ -244,18 +258,90 @@ ensure_repo() {
 }
 
 # ── Tools ────────────────────────────────────────────────────────────────────
-require_bun() {
-  if command -v bun >/dev/null 2>&1; then
-    BUN="$(command -v bun)"
-  elif [ -x "$HOME/.bun/bin/bun" ]; then
-    BUN="$HOME/.bun/bin/bun"
-  else
-    say "安装 Bun"
-    curl -fsSL https://bun.sh/install | bash
-    BUN="$HOME/.bun/bin/bun"
+# The bridge itself is a single static Go binary. Bun/Node is NOT installed
+# by this script any more; only the optional idle-restart notification helper
+# uses it, and degrades to a no-op when absent.
+detect_platform() {
+  local os arch
+  case "$(uname -s)" in
+    Linux*)  os=linux ;;
+    Darwin*) os=darwin ;;
+    MINGW*|MSYS*|CYGWIN*) os=windows ;;
+    *) die "不支持的操作系统: $(uname -s)" ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    armv7*|armv6*|arm) arch=arm ;;
+    *) die "不支持的架构: $(uname -m)" ;;
+  esac
+  PLATFORM_OS="$os"
+  PLATFORM_ARCH="$arch"
+}
+
+resolve_version() {
+  VERSION="${OPENCODE_LARK_VERSION:-v0.6.11}"
+  if [ "$VERSION" = "latest" ]; then
+    local tag
+    tag="$(curl -fsSL -m 20 "https://api.github.com/repos/${RELEASE_REPO}/releases/latest" 2>/dev/null |
+      grep -m1 '"tag_name"' | cut -d'"' -f4 || true)"
+    [ -n "$tag" ] || die "无法获取最新版本号（检查网络/代理，或设置 OPENCODE_LARK_VERSION）"
+    VERSION="$tag"
   fi
-  [ -x "$BUN" ] || die "Bun 安装失败（https://bun.sh）"
-  ok "bun: $BUN"
+  note "版本: $VERSION"
+}
+
+verify_checksum() {
+  local file="$1" url="$2" checksum actual
+  checksum="$(curl -fsSL -m 30 "$url" 2>/dev/null | grep -E '^[0-9a-fA-F]{64}[[:space:]]' | awk '{print $1}' | head -1 || true)"
+  if [ -z "$checksum" ]; then
+    warn "没有 sha256 校验文件，跳过校验"
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    warn "找不到 sha256sum / shasum，跳过校验"
+    return 0
+  fi
+  [ "$actual" = "$checksum" ] || die "二进制 sha256 校验失败（期望 $checksum，实际 $actual）"
+  ok "sha256 校验通过"
+}
+
+build_bridge() {
+  command -v go >/dev/null 2>&1 || return 1
+  say "下载失败，尝试用 Go 从源码构建"
+  (cd "$REPO" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$BRIDGE_BIN.part" ./cmd/opencode-lark) || return 1
+  chmod +x "$BRIDGE_BIN.part"
+  mv -f "$BRIDGE_BIN.part" "$BRIDGE_BIN"
+}
+
+install_bridge() {
+  detect_platform
+  resolve_version
+  local ext="" asset url
+  [ "$PLATFORM_OS" = "windows" ] && ext=".exe"
+  asset="opencode-lark-${VERSION}-${PLATFORM_OS}-${PLATFORM_ARCH}${ext}"
+  url="https://github.com/${RELEASE_REPO}/releases/download/${VERSION}/${asset}"
+  say "下载 $asset"
+  if curl -fSL --retry 3 -m 180 -o "$BRIDGE_BIN.part" "$url"; then
+    verify_checksum "$BRIDGE_BIN.part" "${url}.sha256"
+    chmod +x "$BRIDGE_BIN.part"
+    mv -f "$BRIDGE_BIN.part" "$BRIDGE_BIN"
+  else
+    build_bridge || die "无法获取 opencode-lark 二进制（检查网络/代理，或安装 Go 从源码构建）"
+  fi
+  ok "opencode-lark: $BRIDGE_BIN ($VERSION)"
+}
+
+require_bridge() {
+  if [ -x "$BRIDGE_BIN" ]; then
+    ok "opencode-lark: $BRIDGE_BIN"
+    return 0
+  fi
+  install_bridge
 }
 
 require_opencode() {
@@ -270,12 +356,6 @@ require_opencode() {
   fi
   [ -x "$OPENCODE_BIN" ] || die "opencode 安装失败（https://opencode.ai）"
   ok "opencode: $OPENCODE_BIN ($("$OPENCODE_BIN" --version 2>/dev/null | head -1))"
-}
-
-install_deps() {
-  say "安装依赖"
-  (cd "$REPO" && "$BUN" install --silent)
-  ok "依赖已安装"
 }
 
 find_env_file() {
@@ -384,9 +464,9 @@ run_wizard() {
   fi
 
   if [ -t 0 ]; then
-    (cd "$REPO" && "$BUN" run src/index.ts init)
+    (cd "$REPO" && "$BRIDGE_BIN" init)
   else
-    (cd "$REPO" && "$BUN" run src/index.ts init < /dev/tty)
+    (cd "$REPO" && "$BRIDGE_BIN" init < /dev/tty)
   fi
 
   # The wizard writes the Feishu credentials; the server address and password
@@ -490,17 +570,17 @@ check_feishu() {
 # ── systemd service (Ubuntu: additionally starts at boot) ────────────────────
 install_service() {
   if [ "${OPENCODE_LARK_NO_SERVICE:-0}" = "1" ] || ! has_systemd; then
-    warn "跳过 systemd 服务；手动启动：cd $REPO && $BUN run src/index.ts"
+    warn "跳过 systemd 服务；手动启动：$BRIDGE_BIN"
     return 0
   fi
 
   say "安装 systemd 服务"
   mkdir -p "$(dirname "$UNIT_FILE")" "$STATE_DIR"
   sed -n '/^\[Unit\]/,$p' "$REPO/packaging/opencode-lark.service" \
-    | sed -e "s#__REPO__#$REPO#g" -e "s#__BUN__#$BUN#g" -e "s#__STATE__#$HOME/.local/state#g" \
+    | sed -e "s#__REPO__#$REPO#g" -e "s#__BINARY__#$BRIDGE_BIN#g" -e "s#__STATE__#$HOME/.local/state#g" \
     > "$UNIT_FILE"
   if ! systemctl --user daemon-reload 2>/dev/null; then
-    warn "systemctl --user 不可用；手动启动：cd $REPO && $BUN run src/index.ts"
+    warn "systemctl --user 不可用；手动启动：$BRIDGE_BIN"
     return 0
   fi
 
@@ -515,7 +595,7 @@ install_service() {
   elif systemctl --user enable --now opencode-lark; then
     ok "服务已启动"
   else
-    warn "服务启动失败；手动启动：cd $REPO && $BUN run src/index.ts"
+    warn "服务启动失败；手动启动：$BRIDGE_BIN"
     return 0
   fi
 
@@ -536,9 +616,9 @@ install_service() {
 # ── Commands ─────────────────────────────────────────────────────────────────
 do_install() {
   ensure_repo
-  require_bun
+  BRIDGE_BIN="$REPO/opencode-lark"
+  install_bridge
   require_opencode
-  install_deps
   configure
   check_feishu
   install_service
@@ -559,10 +639,11 @@ do_install() {
 
 do_config() {
   resolve_repo || true
+  BRIDGE_BIN="$REPO/opencode-lark"
   if [ ! -f "$REPO/src/index.ts" ]; then
     die "找不到仓库（$REPO），先运行 install.sh install"
   fi
-  require_bun
+  require_bridge
   require_opencode
 
   local existing_env before="" new_file new_name old
@@ -595,7 +676,7 @@ do_config() {
   check_feishu
 
   if [ "${OPENCODE_LARK_NO_SERVICE:-0}" = "1" ] || ! has_systemd; then
-    note "跳过服务重启；手动重启：cd $REPO && $BUN run src/index.ts"
+    note "跳过服务重启；手动重启：$BRIDGE_BIN"
     return 0
   fi
   if systemctl --user is-active --quiet opencode-lark; then
@@ -604,22 +685,22 @@ do_config() {
   elif systemctl --user start opencode-lark; then
     ok "服务已启动"
   else
-    warn "服务启动失败；手动启动：cd $REPO && $BUN run src/index.ts"
+    warn "服务启动失败；手动启动：$BRIDGE_BIN"
   fi
 }
 
 do_update() {
   resolve_repo || true
+  BRIDGE_BIN="$REPO/opencode-lark"
   if [ ! -f "$REPO/src/index.ts" ]; then
     die "找不到仓库（$REPO），先运行 install.sh install"
   fi
-  require_bun
 
   update_clone
-  install_deps
+  install_bridge
 
   if [ "${OPENCODE_LARK_NO_SERVICE:-0}" = "1" ] || ! has_systemd; then
-    note "跳过服务重启；手动重启：cd $REPO && $BUN run src/index.ts"
+    note "跳过服务重启；手动重启：$BRIDGE_BIN"
     return 0
   fi
   if ! systemctl --user is-active --quiet opencode-lark; then

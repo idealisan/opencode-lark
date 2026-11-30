@@ -15,7 +15,7 @@ This branch is the **Go rewrite**. It has no Bun / Node.js / CGO dependency — 
 
 ## Downloads
 
-Prebuilt binaries from the [latest release](https://github.com/idealisan/opencode-lark/releases/tag/v0.6.0):
+Prebuilt binaries from the [latest release](https://github.com/idealisan/opencode-lark/releases/latest):
 
 | OS | amd64 | arm64 | armv7 |
 |----|-------|-------|-------|
@@ -24,6 +24,24 @@ Prebuilt binaries from the [latest release](https://github.com/idealisan/opencod
 | Linux | ✅ | ✅ | ✅ |
 
 Each binary has a `.sha256` sidecar. A JS source bundle (`.tar.gz` / `.zip`) is also published, but this branch's documentation covers only the Go version.
+
+## One-line install (Linux / macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.sh | bash
+```
+
+The installer downloads the matching static binary from GitHub Releases, runs
+`opencode-lark init`, and installs a systemd **user** service. No Bun / Node.js
+is installed for the bridge itself. Useful knobs:
+
+| Variable | Purpose |
+|----------|---------|
+| `OPENCODE_LARK_VERSION` | Release tag (default `v0.6.11`; `latest` resolves via the GitHub API) |
+| `OPENCODE_LARK_NO_SERVICE=1` | Skip the systemd unit (run the binary manually) |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `OPENCODE_SERVER_PASSWORD` | Non-interactive setup |
+
+Update later with `bash ~/opencode-lark/install.sh update`.
 
 ## Install from source
 
@@ -91,8 +109,10 @@ When no config file exists, the bridge falls back to environment variables. When
 | `OPENCODE_SERVER_PASSWORD` | empty | Basic-auth password (required for opencode v2) |
 | `OPENCODE_CWD` | process cwd | Directory used for session discovery |
 | `OPENCODE_LARK_CONFIG_DIR` | `~/.config/opencode-lark` | Config directory override |
+| `OPENCODE_LARK_ACCOUNT` | — | Pick one app ID when several `.env.*` files exist |
 | `OPENCODE_FEISHU_PORT` | `3000` | Webhook port alias |
-| `FEISHU_WEBHOOK_PORT` | — | Webhook port (overrides the alias) |
+| `FEISHU_WEBHOOK_PORT` | `3000` | Webhook port (overrides the alias) |
+| `messageDebounceMs` (config file) | `0` | Merge rapid messages within this window; `0` disables debounce |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | text | `json` for structured logs |
 
@@ -102,12 +122,12 @@ When multiple `.env.*` files exist, the bridge offers an interactive account pic
 
 | Command | Action |
 |---------|--------|
-| `/help` | Help, plus opencode commands from `/api/command` |
+| `/help` / `/帮助` | Help, plus opencode commands from `/api/command` |
 | `/new` | Create a new session |
-| `/abort` | Interrupt the current execution |
-| `/compact` | Compact the context |
+| `/abort` / `/中断` | Interrupt the current execution |
+| `/compact` / `/压缩` | Compact the context |
 | `/状态` / `/status` | Session status and history size |
-| `/模型` / `/model` | List or switch models |
+| `/模型` / `/model` / `/models` | List or switch models |
 | `/agent` | List or switch agents |
 | `/回复` | Switch concise/full reply mode |
 | `/项目` | Show the project directory |
@@ -174,4 +194,6 @@ The release workflow (`.github/workflows/release.yml`) builds all artifacts when
 - The bridge requires a reachable opencode server; `supervisor` can start one for you if configured.
 - Group messages are processed only when the bot is @mentioned.
 - Cards are capped at 180 elements; longer replies spill into a new card.
+- `defaultAgent` and `feishu.encryptKey` are parsed for compatibility but not consumed. Use `/agent` to switch agents and long-connection mode instead of event encryption. `progress.debounceMs` (default 800 ms) controls the delay before the "Typing" reaction appears; `maxDebounceMs` is not used.
+- On shutdown the bridge stops the opencode server only when no session is active; open cards are persisted and restored as "interrupted" on the next start. A second `SIGINT` / `SIGTERM` forces an immediate exit.
 - This branch is documented for the Go version only; the TypeScript implementation lives on `main`.

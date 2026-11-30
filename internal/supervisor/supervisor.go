@@ -198,6 +198,14 @@ func (s *Supervisor) Close() {
 	s.Stop()
 }
 
+// CloseGraceful stops the idle watchdog but leaves the opencode server
+// process running. Use it on shutdown while sessions are still active: the
+// systemd unit uses KillMode=process, so a detached server survives the
+// bridge's cgroup teardown and can finish the turn.
+func (s *Supervisor) CloseGraceful() {
+	s.closeOnce.Do(func() { close(s.stop) })
+}
+
 // ReadState / WriteState persist the auto-stop marker.
 func (s *Supervisor) WriteState(state map[string]any) error {
 	if s.cfg.StateFile == "" {

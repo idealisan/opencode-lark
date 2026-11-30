@@ -77,36 +77,67 @@ func loadEnvFile(path string) error {
 	return scanner.Err()
 }
 
+// pickAccount selects a config file. It mirrors channel.Manager.Pick but never
+// silently picks the first account in a non-interactive environment: either
+// OPENCODE_LARK_ACCOUNT selects an app ID, or the fallback is logged.
+func pickAccount(log *logging.Logger) *channel.Account {
+	mgr := channel.New()
+	accounts := mgr.List()
+	if len(accounts) == 0 {
+		return nil
+	}
+	if len(accounts) == 1 {
+		return &accounts[0]
+	}
+	if wanted := strings.TrimSpace(os.Getenv("OPENCODE_LARK_ACCOUNT")); wanted != "" {
+		for i := range accounts {
+			if accounts[i].AppID == wanted {
+				return &accounts[i]
+			}
+		}
+		log.Warn("OPENCODE_LARK_ACCOUNT=%s 不匹配任何账号，改用第一个 (%s)", wanted, accounts[0].AppID)
+		return &accounts[0]
+	}
+	if !term.IsTerminal(int(syscall.Stdin)) {
+		log.Warn("检测到 %d 个账号且无终端：默认选择第一个 (%s)；请用 OPENCODE_LARK_ACCOUNT 指定",
+			len(accounts), accounts[0].AppID)
+		return &accounts[0]
+	}
+	return mgr.Pick()
+}
+
 func run(log *logging.Logger) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	// Phase 0: account selection and env loading.
-	if account := channel.New().Pick(); account != nil {
+	if account := pickAccount(log); account != nil {
 		if err := loadEnvFile(account.FilePath); err != nil {
 			log.Warn("load env %s: %v", account.FilePath, err)
 		}
 	}
 	cfg, err := config.Load("")
+	if err != nil || cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
+		// Missing credentials (and other validation errors) are recoverable
+		// through the wizard, but only when there is a terminal to drive it.
+		if term.IsTerminal(int(syscall.Stdin)) {
+			if err != nil {
+				log.Warn("配置无效：%v，进入初始化向导", err)
+			}
+			if werr := cli.RunWizard(ctx); werr != nil {
+				return werr
+			}
+			if account := pickAccount(log); account != nil {
+				_ = loadEnvFile(account.FilePath)
+			}
+			cfg, err = config.Load("")
+		}
+	}
 	if err != nil {
 		return err
 	}
 	if cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
-		if term.IsTerminal(int(syscall.Stdin)) {
-			if err := cli.RunWizard(ctx); err != nil {
-				return err
-			}
-			if account := channel.New().Pick(); account != nil {
-				_ = loadEnvFile(account.FilePath)
-			}
-			cfg, err = config.Load("")
-			if err != nil {
-				return err
-			}
-		}
-		if cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
-			return fmt.Errorf("Feishu credentials missing: set FEISHU_APP_ID / FEISHU_APP_SECRET or run init")
-		}
+		return fmt.Errorf("Feishu credentials missing: set FEISHU_APP_ID / FEISHU_APP_SECRET or run init")
 	}
 	log.Info("platform: %s", cfg.Feishu.Domain)
 
@@ -122,7 +153,9 @@ func run(log *logging.Logger) error {
 		IdleTimeoutMs: int64(cfg.Opencode.Server.IdleTimeoutMs),
 		Gateway:       gateway, Log: log,
 	})
-	defer sup.Close()
+	// Stop the idle watchdog on exit. Terminating the server itself is decided
+	// by the shutdown handler below, based on whether sessions are still active.
+	defer sup.CloseGraceful()
 	if !sup.EnsureRunning(ctx) {
 		log.Warn("opencode server not reachable — will retry on demand")
 	}
@@ -274,10 +307,33 @@ func run(log *logging.Logger) error {
 	go func() {
 		<-sigCh
 		log.Info("shutting down")
+		// The JS bridge closes all streaming cards first. In the Go version
+		// open cards are persisted by the registry and restored as
+		// "interrupted" on the next start, so there is no in-memory card to
+		// close here. Do check for active sessions before killing the server:
+		// stopping it mid-turn would abort the reply. systemd's
+		// KillMode=process lets the detached server survive our teardown.
+		if statuses, aerr := gateway.ActiveStatuses(context.Background()); aerr != nil {
+			log.Warn("check active sessions: %v — leaving opencode server running", aerr)
+		} else if len(statuses) == 0 {
+			sup.Stop()
+		} else {
+			log.Info("%d active session(s) — leaving opencode server running", len(statuses))
+		}
 		cancel()
 		ws.Close()
+
+		// A second SIGINT/SIGTERM forces an immediate exit, e.g. when a
+		// session is stuck and the operator does not want to wait.
+		<-sigCh
+		log.Warn("second signal — forcing exit")
+		os.Exit(1)
 	}()
 
 	log.Info("bridge running (webhook :%d)", cfg.Feishu.WebhookPort)
-	return bridge.Run(ctx, events)
+	if err := bridge.Run(ctx, events); err != nil {
+		sup.Stop()
+		return err
+	}
+	return nil
 }

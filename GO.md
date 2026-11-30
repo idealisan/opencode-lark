@@ -62,9 +62,12 @@ the hand-written protobuf frame codec (`internal/feishu/pb.go`, deleted) and the
 manual device-code polling loop — the SDK handles framing, ping, reconnect and
 event flattening. REST message/card calls and state stores remain in-house.
 
-`scripts/patch-sdk-arm.sh` patches an upstream `math.MaxInt64` overflow in
-`service/drive/v1` so 32-bit `linux/arm` builds work; the release workflow runs
-it before cross-compiling.
+The 32-bit `linux/arm` build needs an upstream `math.MaxInt64` overflow in
+`service/drive/v1` patched. `.github/workflows/release.yml` does this inline:
+it runs `go mod vendor`, replaces the constant in
+`vendor/github.com/larksuite/oapi-sdk-go/v3/service/drive/v1/api_ext.go`
+with `int(^uint(0) >> 1)`, drops the now-unused `math` import, then builds.
+There is no separate `patch-sdk-arm.sh` script in the release path.
 
 ## Protocol compatibility
 
@@ -109,9 +112,17 @@ shared
 
 Under the data directory (default `./data`): `sessions.db`, `open-card.json`, `reply-mode.json`, `welcome.json`, `restart-pending.json`, `attachments/`.
 
+## Configuration & shutdown
+
+- `internal/config.Load` validates required values at the end: app ID / secret, webhook port (1–65535), `messageDebounceMs >= 0`. With a terminal available, a validation error opens the setup wizard instead of failing outright.
+- All environment variables override config-file values, including `OPENCODE_SERVER_USERNAME`, `FEISHU_VERIFICATION_TOKEN`, `FEISHU_ENCRYPT_KEY`, `FEISHU_WEBHOOK_PORT` and `FEISHU_DOMAIN` (an explicit `feishu` switches a file that says `lark` back).
+- When `opencode.server.args` is unset, the supervisor's `--port` is derived from `opencode.url` (fallback 4096), so the example config and the spawned server can never disagree.
+- On shutdown the idle watchdog always stops; the opencode server is terminated only when `ActiveStatuses` is empty. Open cards are restored as "interrupted" on the next start, and a second signal forces an immediate exit.
+- Parsed but not consumed (kept for compatibility): `defaultAgent`, `feishu.encryptKey`, `progress.maxDebounceMs`. `progress.debounceMs` (default 800 ms) sets the delay before the "Typing" reaction.
+
 ## Known differences from the TypeScript version
 
-- Deduplication is an in-memory map keyed by `event_id` (10 minutes) rather than SQLite with both `event_id` and `message_id` (60 seconds).
+- Deduplication uses two in-memory maps (`event_id` 60s, `message_id` 24h, matching the JS TTLs) rather than SQLite; card callbacks use a separate 5-minute `event_id` map. State is lost on restart.
 - Environment variables override config-file values; the TS version only uses env when no config file exists.
 - Logging uses `LOG_LEVEL` / `LOG_FORMAT=json` instead of `OHMYOPENCLAW_LOG_LEVEL`.
 - Markdown conversion covers the main rules but not every edge case of the TS adapter.
