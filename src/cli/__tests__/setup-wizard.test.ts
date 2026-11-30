@@ -10,7 +10,7 @@ vi.mock("node:fs", () => ({
   mkdirSync: vi.fn(),
 }))
 
-import { needsSetup } from "../setup-wizard.js"
+import { needsSetup, resolvePlatformChoice } from "../setup-wizard.js"
 
 describe("setup-wizard", () => {
   const mockExistsSync = fs.existsSync as unknown as ReturnType<typeof vi.fn>
@@ -142,5 +142,28 @@ describe("setup-wizard", () => {
     // Should have checked CONFIG_DIR and config search paths
     expect(mockExistsSync).toHaveBeenCalled()
     expect(mockExistsSync.mock.calls.length).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe("resolvePlatformChoice", () => {
+  it("keeps the fallback for an empty answer", () => {
+    expect(resolvePlatformChoice("", "feishu")).toBe("feishu")
+    expect(resolvePlatformChoice("   ", "lark")).toBe("lark")
+  })
+
+  it("accepts numeric choices", () => {
+    expect(resolvePlatformChoice("1", "lark")).toBe("feishu")
+    expect(resolvePlatformChoice("2", "feishu")).toBe("lark")
+  })
+
+  it("accepts platform names", () => {
+    expect(resolvePlatformChoice("feishu", "lark")).toBe("feishu")
+    expect(resolvePlatformChoice("lark", "feishu")).toBe("lark")
+    expect(resolvePlatformChoice("飞书", "lark")).toBe("feishu")
+  })
+
+  it("keeps the fallback for unknown answers", () => {
+    expect(resolvePlatformChoice("3", "lark")).toBe("lark")
+    expect(resolvePlatformChoice("banana", "feishu")).toBe("feishu")
   })
 })

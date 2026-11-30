@@ -345,7 +345,7 @@ run_wizard() {
     export OPENCODE_SERVER_URL="$SERVER_URL"
   fi
 
-  say "配置飞书应用（扫码自动创建并授权，或手动输入 App ID / App Secret）"
+  say "配置平台应用（第一步选择飞书或 Lark，然后扫码自动创建并授权，或手动输入 App ID / App Secret）"
   if [ -z "${OPENCODE_SERVER_PASSWORD:-}" ]; then
     # `curl … | bash` leaves stdin at EOF (it is the script's own pipe), so the
     # prompts must read the controlling terminal explicitly.
@@ -409,7 +409,7 @@ run_wizard() {
   fi
 
   chmod 600 "$CONFIG_DIR"/.env.* 2>/dev/null || true
-  ok "飞书配置完成"
+  ok "平台配置完成"
 }
 
 configure() {

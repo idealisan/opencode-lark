@@ -1,6 +1,7 @@
 /**
  * Interactive CLI setup wizard for opencode-lark.
- * Guides new users through Feishu credentials, server connection, and .env creation.
+ * Guides new users through platform selection (Feishu vs Lark), credentials,
+ * server connection, and .env creation.
  */
 
 import * as fs from "node:fs"
@@ -24,6 +25,24 @@ const CONFIG_SEARCH_PATHS = [
   path.resolve("opencode-feishu.jsonc"),
   path.resolve("opencode-feishu.json"),
 ]
+
+/** Chat platform / API domain. Both share one SDK but use different endpoints. */
+export type Platform = "feishu" | "lark"
+
+/**
+ * Resolve the platform from the wizard's answer.
+ * Exported so the choice logic can be unit-tested without driving the TTY.
+ *
+ * Accepts "1"/"feishu"/"飞书" and "2"/"lark"; empty or unknown answers keep
+ * `fallback` (derived from FEISHU_DOMAIN, or feishu by default).
+ */
+export function resolvePlatformChoice(answer: string, fallback: Platform): Platform {
+  const value = answer.trim().toLowerCase()
+  if (value === "") return fallback
+  if (value === "1" || value === "feishu" || value === "飞书") return "feishu"
+  if (value === "2" || value === "lark") return "lark"
+  return fallback
+}
 
 /**
  * Check whether interactive setup is needed.
@@ -173,12 +192,28 @@ export async function runSetupWizard(): Promise<void> {
       `\n${bold("🚀 Welcome to opencode-lark!")}\n\nNo configuration found. Let's set things up.\n\n`,
     )
 
-    // ── Step 1/3: Feishu Credentials ──
-    process.stdout.write(dim("Step 1/3: Feishu Credentials") + "\n")
+    // ── Step 1/4: Platform (Feishu vs Lark) ──
+    // Must come before credentials: the platform decides which open platform
+    // endpoints we use, and writing the wrong FEISHU_DOMAIN makes the bot
+    // unreachable (1000040351 "Incorrect domain name" on the WS callback).
+    process.stdout.write(dim("Step 1/4: Platform") + "\n")
+
+    const defaultDomain: Platform = process.env.FEISHU_DOMAIN === "lark" ? "lark" : "feishu"
+    const platformAnswer = await rl.question(
+      "  Which platform are you connecting to?\n" +
+        "  1. Feishu (飞书 · 中国版)\n" +
+        "  2. Lark (国际版)\n" +
+        `  选择 [${defaultDomain === "lark" ? "2" : "1"}]: `,
+    )
+    let domain = resolvePlatformChoice(platformAnswer, defaultDomain)
+    process.stdout.write(green(`  ✓ Platform: ${domain === "lark" ? "Lark" : "Feishu"}`) + "\n\n")
+
+    // ── Step 2/4: Credentials ──
+    const platformLabel = domain === "lark" ? "Lark" : "Feishu"
+    process.stdout.write(dim(`Step 2/4: ${platformLabel} Credentials`) + "\n")
 
     let appId = ""
     let appSecret = ""
-    let domain: "feishu" | "lark" = process.env.FEISHU_DOMAIN === "lark" ? "lark" : "feishu"
 
     if (process.stdin.isTTY) {
       const choice = (await rl.question(
@@ -187,12 +222,17 @@ export async function runSetupWizard(): Promise<void> {
       if (choice === "1") {
         const { qrRegister } = await import("./feishu-onboard.js")
         const result = await qrRegister({
+          // Start the QR flow on the platform the user selected. The flow can
+          // still auto-switch to Lark when tenant_brand says so.
+          domain,
           onQrUrl: (url) => process.stdout.write(dim(`  打开链接: ${url}\n`)),
         })
         if (result) {
           appId = result.appId
           appSecret = result.appSecret
-          domain = result.domain ?? "feishu"
+          // Keep the QR auto-detection when it reports a platform; otherwise
+          // honour the explicit choice made in Step 1.
+          domain = result.domain ?? domain
           process.stdout.write(green(`  ✓ 应用创建成功: ${appId}`) + "\n\n")
         } else {
           process.stdout.write(red("  扫码未完成，回退到手动输入。") + "\n")
@@ -201,7 +241,7 @@ export async function runSetupWizard(): Promise<void> {
     }
 
     while (!appId) {
-      appId = (await rl.question("  Enter your Feishu App ID: ")).trim()
+      appId = (await rl.question(`  Enter your ${platformLabel} App ID: `)).trim()
       if (!appId) {
         process.stdout.write(red("  App ID cannot be empty.") + "\n")
       }
@@ -211,7 +251,7 @@ export async function runSetupWizard(): Promise<void> {
     rl.close()
 
     while (!appSecret) {
-      appSecret = (await readSecret("  Enter your Feishu App Secret: ")).trim()
+      appSecret = (await readSecret(`  Enter your ${platformLabel} App Secret: `)).trim()
       if (!appSecret) {
         process.stdout.write(red("  App Secret cannot be empty.") + "\n")
       }
@@ -226,8 +266,8 @@ export async function runSetupWizard(): Promise<void> {
     })
 
     try {
-      // ── Step 2/3: opencode Server ──
-      process.stdout.write(dim("Step 2/3: opencode Server") + "\n")
+      // ── Step 3/4: opencode Server ──
+      process.stdout.write(dim("Step 3/4: opencode Server") + "\n")
 
       // A custom port comes in through OPENCODE_SERVER_URL (the installer
       // starts its temporary server there and saves the same value); 4096 is
@@ -292,8 +332,8 @@ export async function runSetupWizard(): Promise<void> {
         }
       }
 
-      // ── Step 3/3: Save Configuration ──
-      process.stdout.write(dim("Step 3/3: Save Configuration") + "\n")
+      // ── Step 4/4: Save Configuration ──
+      process.stdout.write(dim("Step 4/4: Save Configuration") + "\n")
 
       ensureConfigDir()
       const envPath = path.join(CONFIG_DIR, `.env.${appId}`)
