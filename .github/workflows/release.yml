@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  # ── JS / Bun source distribution ─────────────────────────────────────────
+  js:
+    name: Build JS artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package source
+        run: |
+          set -e
+          TAG="${{ steps.tag.outputs.value }}"
+          mkdir -p dist
+          # Explicit file list: never bundle .env (contains secrets), node_modules, data, .git.
+          tar -czf "dist/opencode-lark-js-${TAG}.tar.gz" \
+            src bin scripts packaging \
+            package.json bun.lock install.sh start.sh \
+            README.md README.zh-CN.md AGENTS.md CHANGELOG.md CONTRIBUTING.md LICENSE \
+            opencode-lark.example.jsonc .env.example tsconfig.json vitest.config.ts
+          (cd dist && zip -q "opencode-lark-js-${TAG}.zip" "opencode-lark-js-${TAG}.tar.gz")
+          # Provide a checksum file for both artifacts.
+          (cd dist && sha256sum "opencode-lark-js-${TAG}.tar.gz" "opencode-lark-js-${TAG}.zip" > "opencode-lark-js-${TAG}.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js
+          path: dist/*
+
+  # ── Go: 3 OS × 2 arch + linux/armv7 ──────────────────────────────────────
+  go:
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, arch: amd64, ext: .exe, arm: '' }
+          - { os: windows, arch: arm64, ext: .exe, arm: '' }
+          - { os: darwin,  arch: amd64, ext: '',   arm: '' }
+          - { os: darwin,  arch: arm64, ext: '',   arm: '' }
+          - { os: linux,   arch: amd64, ext: '',   arm: '' }
+          - { os: linux,   arch: arm64, ext: '',   arm: '' }
+          - { os: linux,   arch: arm,   ext: '',   arm: '7' }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          GOARM: ${{ matrix.arm }}
+        run: |
+          set -e
+          TAG="${{ steps.tag.outputs.value }}"
+          NAME="opencode-lark-${TAG}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}"
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o "dist/${NAME}" ./cmd/opencode-lark
+          (cd dist && sha256sum "${NAME}" > "${NAME}.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+
+  # ── Publish GitHub Release ────────────────────────────────────────────────
+  release:
+    name: Publish release
+    needs: [js, go]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.value }}
+          name: opencode-lark ${{ steps.tag.outputs.value }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true
