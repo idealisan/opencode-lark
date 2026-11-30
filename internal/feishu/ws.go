@@ -72,7 +72,9 @@ func (w *WSClient) Close() { close(w.stop) }
 
 func (w *WSClient) endpoint(ctx context.Context) (string, wsConfig, error) {
 	root := strings.TrimSuffix(w.client.base, "/open-apis")
-	body := map[string]string{"app_id": w.client.appID, "app_secret": w.client.appSecret}
+	// The SDK sends AppID/AppSecret (capitalised) with a `locale: zh` header.
+	// Lowercase app_id/app_secret makes the endpoint return 9499 Bad Request.
+	body := map[string]string{"AppID": w.client.appID, "AppSecret": w.client.appSecret}
 	data, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		root+"/callback/ws/endpoint", bytes.NewReader(data))
@@ -80,6 +82,7 @@ func (w *WSClient) endpoint(ctx context.Context) (string, wsConfig, error) {
 		return "", wsConfig{}, err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("locale", "zh")
 	resp, err := w.client.client.Do(req)
 	if err != nil {
 		return "", wsConfig{}, err
