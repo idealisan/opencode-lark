@@ -159,7 +159,47 @@ func run(log *logging.Logger) error {
 	events := gateway.SubscribeEvents(ctx, &lastEventID)
 	go gateway.WarmModelLimits(ctx)
 
+	// Card action callback: route to the form/question/permission handler.
+	poller := interactive.New(gateway, client, "", log)
+	go poller.Run(ctx)
+	defer poller.Close()
+
 	ws := feishu.NewWSClient(client)
+	// Card button clicks can arrive over the WebSocket long connection rather
+	// than the webhook. Route them to the same handler and let the WS ack carry
+	// the response back to Feishu.
+	ws.SetCardHandler(func(body map[string]any) map[string]any {
+		actionMap, _ := body["action"].(map[string]any)
+		operator, _ := body["operator"].(map[string]any)
+		contextMap, _ := body["context"].(map[string]any)
+		sv := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+		act := &types.FeishuCardAction{
+			OpenMessageID: sv(contextMap, "open_message_id"),
+			OpenChatID:    sv(contextMap, "open_chat_id"),
+		}
+		if act.OpenMessageID == "" {
+			act.OpenMessageID = sv(body, "open_message_id")
+		}
+		if act.OpenChatID == "" {
+			act.OpenChatID = sv(body, "open_chat_id")
+		}
+		act.Operator.OpenID = sv(operator, "open_id")
+		if actionMap != nil {
+			act.Action.Tag = sv(actionMap, "tag")
+			if v, ok := actionMap["value"].(map[string]any); ok {
+				act.Action.Value = map[string]string{}
+				for k, val := range v {
+					if s, ok := val.(string); ok {
+						act.Action.Value[k] = s
+					}
+				}
+			}
+			if fv, ok := actionMap["form_value"].(map[string]any); ok {
+				act.Action.FormValue = fv
+			}
+		}
+		return poller.HandleAction(ctx, act)
+	})
 	go func() {
 		if err := ws.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Error("feishu websocket: %v", err)
@@ -169,23 +209,14 @@ func run(log *logging.Logger) error {
 	// Phase 5: bridge.
 	bridge := handler.New(cfg, gateway, client, ws, store, registry, log, botID)
 	bridge.SetSupervisor(sup)
-
-	// Card action callback: route to the form/question/permission handler.
-	poller := interactive.New(gateway, client, "", log)
 	bridge.SetPoller(poller)
-	go poller.Run(ctx)
-	defer poller.Close()
 
 	hook := webhook.New(cfg.Feishu.VerificationToken, cfg.Feishu.WebhookPort,
 		func(c context.Context, ev *types.FeishuMessageEvent) {
 			bridge.HandleWebhookMessage(c, ev)
 		},
 		func(c context.Context, a *types.FeishuCardAction) map[string]any {
-			return poller.HandleAction(c, &struct {
-				Tag       string
-				Value     map[string]string
-				FormValue map[string]any
-			}{Tag: a.Action.Tag, Value: a.Action.Value, FormValue: a.Action.FormValue})
+			return poller.HandleAction(c, a)
 		})
 	go func() {
 		if err := hook.Start(ctx); err != nil && ctx.Err() == nil {

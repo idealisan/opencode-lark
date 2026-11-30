@@ -240,6 +240,24 @@ func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID strin
 	return err
 }
 
+type ChatInfo struct {
+	Name      string `json:"name"`
+	ChatType  string `json:"chat_type"`
+	UserCount int    `json:"user_count"`
+}
+
+func (c *Client) GetChatInfo(ctx context.Context, chatID string) (*ChatInfo, error) {
+	out, err := c.request(ctx, http.MethodGet, "/im/v1/chats/"+url.PathEscape(chatID), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var info ChatInfo
+	if err := json.Unmarshal(out.Data, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
 type BotInfo struct {
 	OpenID  string `json:"open_id"`
 	AppName string `json:"app_name"`

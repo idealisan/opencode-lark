@@ -59,18 +59,13 @@ func encodeHeader(h PBHeader) []byte {
 // Marshal encodes a Frame using protobuf field numbers 1..9.
 func (f Frame) Marshal() []byte {
 	var b []byte
-	if f.SeqID != 0 {
-		b = appendVarintField(b, 1, f.SeqID)
-	}
-	if f.LogID != 0 {
-		b = appendVarintField(b, 2, f.LogID)
-	}
-	if f.Service != 0 {
-		b = appendVarintField(b, 3, uint64(int64(f.Service)))
-	}
-	if f.Method != 0 {
-		b = appendVarintField(b, 4, uint64(int64(f.Method)))
-	}
+	// Fields 1–4 are proto2 `required` in pbbp2.Frame: they must always be
+	// encoded, even when zero. Omitting SeqID/LogID/Method would make the
+	// server reject ping and event-ack frames.
+	b = appendVarintField(b, 1, f.SeqID)
+	b = appendVarintField(b, 2, f.LogID)
+	b = appendVarintField(b, 3, uint64(int64(f.Service)))
+	b = appendVarintField(b, 4, uint64(int64(f.Method)))
 	for _, h := range f.Headers {
 		b = appendBytes(b, 5, encodeHeader(h))
 	}

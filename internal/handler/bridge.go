@@ -56,12 +56,13 @@ type Bridge struct {
 	poller    *interactive.Poller
 	sup       *supervisor.Supervisor
 
-	mu          sync.Mutex
-	dedup       map[string]time.Time
-	cards       map[string]*feishu.StreamingCard
-	listeners   *utils.Listeners
-	lastText    map[string]string
-	chatSession map[string]string
+	mu           sync.Mutex
+	dedup        map[string]time.Time
+	dedupMessage map[string]time.Time
+	cards        map[string]*feishu.StreamingCard
+	listeners    *utils.Listeners
+	lastText     map[string]string
+	chatSession  map[string]string
 }
 
 func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
@@ -69,17 +70,18 @@ func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
 	b := &Bridge{
 		cfg: cfg, gateway: gateway, client: client, ws: ws, store: store, registry: registry,
 		proc: streaming.NewProcessor(), log: log, botID: botID,
-		commands:    command.New(log),
-		progress:    progress.New(client, log),
-		pending:     pending.New(),
-		replyMode:   replymode.New(cfg),
-		welcome:     welcome.New(cfg),
-		subagents:   subagent.New(gateway),
-		dedup:       map[string]time.Time{},
-		cards:       map[string]*feishu.StreamingCard{},
-		listeners:   utils.NewListeners(),
-		lastText:    map[string]string{},
-		chatSession: map[string]string{},
+		commands:     command.New(log),
+		progress:     progress.New(client, log),
+		pending:      pending.New(),
+		replyMode:    replymode.New(cfg),
+		welcome:      welcome.New(cfg),
+		subagents:    subagent.New(gateway),
+		dedup:        map[string]time.Time{},
+		dedupMessage: map[string]time.Time{},
+		cards:        map[string]*feishu.StreamingCard{},
+		listeners:    utils.NewListeners(),
+		lastText:     map[string]string{},
+		chatSession:  map[string]string{},
 	}
 	b.debounce = debounce.New(time.Duration(cfg.MessageDebounceMs)*time.Millisecond, b.flushDebounced)
 	return b
@@ -193,15 +195,28 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 			}
 		}
 		if !mentioned {
-			return
+			// Solo group (only the bot and the sender) needs no @mention.
+			if info, err := b.client.GetChatInfo(ctx, ev.ChatID); err == nil && info.UserCount == 1 {
+				b.log.Info("solo group detected, processing without @mention")
+			} else {
+				return
+			}
 		}
 	}
 	b.mu.Lock()
+	dup := false
 	if last, ok := b.dedup[ev.EventID]; ok && time.Since(last) < 10*time.Minute {
+		dup = true
+	}
+	if last, ok := b.dedupMessage[ev.MessageID]; ok && time.Since(last) < 10*time.Minute {
+		dup = true
+	}
+	if dup {
 		b.mu.Unlock()
 		return
 	}
 	b.dedup[ev.EventID] = time.Now()
+	b.dedupMessage[ev.MessageID] = time.Now()
 	b.mu.Unlock()
 
 	text, files, err := media.Prepare(ctx, b.cfg, b.client, ev.MessageID, ev.Message)
@@ -293,7 +308,56 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	b.proc.Own(sessionID)
 	var fullText string
 	var unsub func()
+	var once sync.Once
+	var watchdog *time.Timer
+
+	closeTurn := func(state, errText string) {
+		once.Do(func() {
+			if watchdog != nil {
+				watchdog.Stop()
+			}
+			status := "✅ 已完成"
+			final := fullText
+			switch state {
+			case "error":
+				status = "❌ 失败"
+				if final == "" {
+					final = "❌ 本轮失败：" + errText
+				}
+			case "interrupted":
+				status = "⚠️ 已中断"
+				if final == "" {
+					final = "⚠️ 本轮已中断"
+				}
+			default:
+				if final == "" {
+					final = "（无回复）"
+				}
+			}
+			b.progress.Stop(context.Background(), ev.MessageID)
+			_ = media.SendOutbound(context.Background(), b.cfg, b.client, ev.ChatID, media.ExtractPaths(fullText))
+			card.Close(final, status)
+			b.mu.Lock()
+			delete(b.cards, ev.ChatID)
+			delete(b.lastText, sessionID)
+			delete(b.chatSession, ev.ChatID)
+			b.mu.Unlock()
+			if b.registry != nil {
+				b.registry.Unregister(ev.ChatID)
+			}
+			unsub()
+			b.proc.Unown(sessionID)
+			for _, item := range b.pending.Drain(sessionID) {
+				go b.processMessageWith(context.Background(), item.Msg, item.Text, nil)
+			}
+		})
+	}
+
 	unsub = b.listeners.Add(sessionID, func(payload map[string]any) {
+		// Any activity resets the turn-end watchdog (JS IDLE_CLOSE_MS = 120s).
+		if watchdog != nil {
+			watchdog.Reset(120 * time.Second)
+		}
 		if payload["text"] != nil {
 			fullText = payload["text"].(string)
 			card.SetText(fullText)
@@ -313,44 +377,13 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 			return
 		}
 		if payload["idle"] == true {
-			state := fmt.Sprint(payload["state"])
-			status := "✅ 已完成"
-			final := fullText
-			switch state {
-			case "error":
-				status = "❌ 失败"
-				if final == "" {
-					final = "❌ 本轮失败：" + fmt.Sprint(payload["error"])
-				}
-			case "interrupted":
-				status = "⚠️ 已中断"
-				if final == "" {
-					final = "⚠️ 本轮已中断"
-				}
-			default:
-				if final == "" {
-					final = "（无回复）"
-				}
-			}
-			b.progress.Stop(context.Background(), ev.MessageID)
-			// Send any files the agent produced during this turn.
-			_ = media.SendOutbound(context.Background(), b.cfg, b.client, ev.ChatID, media.ExtractPaths(fullText))
-			card.Close(final, status)
-			b.mu.Lock()
-			delete(b.cards, ev.ChatID)
-			delete(b.lastText, sessionID)
-			delete(b.chatSession, ev.ChatID)
-			b.mu.Unlock()
-			if b.registry != nil {
-				b.registry.Unregister(ev.ChatID)
-			}
-			unsub()
-			b.proc.Unown(sessionID)
-			// Flush any queued prompts.
-			for _, item := range b.pending.Drain(sessionID) {
-				go b.processMessageWith(context.Background(), item.Msg, item.Text, nil)
-			}
+			closeTurn(fmt.Sprint(payload["state"]), fmt.Sprint(payload["error"]))
 		}
+	})
+
+	watchdog = time.AfterFunc(120*time.Second, func() {
+		b.log.Warn("turn watchdog fired for session %s — closing card as interrupted", sessionID)
+		closeTurn("interrupted", "")
 	})
 
 	if b.sup != nil {
@@ -359,6 +392,9 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	err = b.gateway.SendPrompt(ctx, sessionID, text, files)
 	if err != nil {
 		b.log.Error("send prompt: %v", err)
+		if watchdog != nil {
+			watchdog.Stop()
+		}
 		// 404 self-healing: drop mapping and retry once.
 		if strings.Contains(err.Error(), "404") {
 			_ = b.store.Delete(key)
@@ -367,6 +403,10 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 			return b.processMessageWith(ctx, ev, text, files)
 		}
 		b.progress.Stop(context.Background(), ev.MessageID)
+		card.Close("❌ 发送失败："+err.Error(), "❌ 失败")
+		b.mu.Lock()
+		delete(b.cards, ev.ChatID)
+		b.mu.Unlock()
 		unsub()
 		b.proc.Unown(sessionID)
 	}

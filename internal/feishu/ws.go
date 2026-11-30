@@ -35,24 +35,32 @@ type wsEndpoint struct {
 
 // WSEvent is a normalized event delivered by the long connection.
 type WSEvent struct {
-	Type string
-	Body map[string]any
+	Type   string
+	Body   map[string]any
+	Header map[string]any
 }
 
 type fragment struct {
 	sum   int
 	parts [][]byte
+	born  time.Time
 }
+
+// CardHandler handles card.action.trigger and returns the callback response
+// that must be sent back within 3 seconds.
+type CardHandler func(map[string]any) map[string]any
 
 // WSClient maintains the Feishu long connection.
 type WSClient struct {
-	client *Client
-	events chan WSEvent
+	client      *Client
+	events      chan WSEvent
+	cardHandler CardHandler
 
 	mu        sync.Mutex
 	serviceID int32
 	seqID     uint64
 	fragments map[string]*fragment
+	pingEvery time.Duration
 
 	stop chan struct{}
 }
@@ -62,11 +70,14 @@ func NewWSClient(c *Client) *WSClient {
 		client:    c,
 		events:    make(chan WSEvent, 64),
 		fragments: map[string]*fragment{},
+		pingEvery: 120 * time.Second,
 		stop:      make(chan struct{}),
 	}
 }
 
 func (w *WSClient) Events() <-chan WSEvent { return w.events }
+
+func (w *WSClient) SetCardHandler(h CardHandler) { w.cardHandler = h }
 
 func (w *WSClient) Close() { close(w.stop) }
 
@@ -96,14 +107,17 @@ func (w *WSClient) endpoint(ctx context.Context) (string, wsConfig, error) {
 	if out.Code != 0 || out.Data.URL == "" {
 		return "", wsConfig{}, fmt.Errorf("ws endpoint: code=%d", out.Code)
 	}
-	// URL is a query string such as "?device_id=...&service_id=...".
-	u := out.Data.URL
-	if !strings.HasPrefix(u, "?") {
-		u = "?" + strings.TrimPrefix(u, "/")
+	// The SDK uses the returned URL verbatim as the WebSocket address:
+	//   connectUrl = URL; new WebSocket(connectUrl)
+	// It is a full wss:// URL, not a query string. Rebuilding it from the
+	// REST host produces a bad handshake.
+	wsURL := out.Data.URL
+	if !strings.HasPrefix(wsURL, "ws://") && !strings.HasPrefix(wsURL, "wss://") {
+		// Tolerate a bare query string just in case the endpoint returns one.
+		q := strings.TrimPrefix(wsURL, "?")
+		wsURL = "wss://" + strings.TrimPrefix(root, "https://") + "/callback/ws/endpoint?" + q
 	}
-	q := strings.TrimPrefix(u, "?")
-	wsURL := "wss://" + strings.TrimPrefix(root, "https://") + "/callback/ws/endpoint?" + q
-	if sid := queryValue(q, "service_id"); sid != "" {
+	if sid := queryValue(wsURL, "service_id"); sid != "" {
 		if n, err := strconv.Atoi(sid); err == nil {
 			w.mu.Lock()
 			w.serviceID = int32(n)
@@ -143,29 +157,57 @@ func (w *WSClient) pingFrame() []byte {
 
 // Run connects and maintains the WebSocket until ctx is cancelled.
 func (w *WSClient) Run(ctx context.Context) error {
-	ping := 120 * time.Second
+	backoff := 2 * time.Second
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		wsURL, cfg, err := w.endpoint(ctx)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			continue
 		}
 		if cfg.PingInterval > 0 {
-			ping = time.Duration(cfg.PingInterval) * time.Second
+			w.mu.Lock()
+			w.pingEvery = time.Duration(cfg.PingInterval) * time.Second
+			w.mu.Unlock()
 		}
+		w.mu.Lock()
+		ping := w.pingEvery
+		w.mu.Unlock()
+
 		conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
 		if err != nil {
-			return err
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			continue
 		}
-		err = w.readLoop(ctx, conn, ping)
+		_ = w.readLoop(ctx, conn, ping)
 		conn.Close()
 		if ctx.Err() != nil {
 			return nil
 		}
-		_ = err
+		backoff = 2 * time.Second
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(2 * time.Second):
+		case <-time.After(backoff):
 		}
 	}
 }
@@ -202,7 +244,17 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn, ping time
 			continue
 		}
 		typ := headerValue(frame.Headers, "type")
-		if typ == "pong" || typ == "ping" {
+		if typ == "pong" {
+			// SDK parses pong payload and refreshes the heartbeat config.
+			var cfg wsConfig
+			if json.Unmarshal(frame.Payload, &cfg) == nil && cfg.PingInterval > 0 {
+				w.mu.Lock()
+				w.pingEvery = time.Duration(cfg.PingInterval) * time.Second
+				w.mu.Unlock()
+			}
+			continue
+		}
+		if typ == "ping" {
 			continue
 		}
 		if typ != "event" {
@@ -211,11 +263,21 @@ func (w *WSClient) readLoop(ctx context.Context, conn *websocket.Conn, ping time
 		payload, complete := w.reassemble(frame)
 		if payload == nil {
 			// ack immediately even for fragments
-			w.ack(conn, frame, map[string]any{"code": 200})
+			w.ack(conn, frame, nil)
 			continue
 		}
+		var result map[string]any
+		if typ == "card.action.trigger" || bytes.Contains(payload, []byte(`"card.action.trigger"`)) {
+			var env struct {
+				Header map[string]any `json:"header"`
+				Event  map[string]any `json:"event"`
+			}
+			if json.Unmarshal(payload, &env) == nil && w.cardHandler != nil {
+				result = w.cardHandler(env.Event)
+			}
+		}
 		if complete {
-			w.ack(conn, frame, map[string]any{"code": 200, "data": ""})
+			w.ack(conn, frame, result)
 		}
 		w.dispatch(payload)
 	}
@@ -229,9 +291,15 @@ func (w *WSClient) reassemble(frame Frame) ([]byte, bool) {
 		return frame.Payload, true
 	}
 	w.mu.Lock()
+	// Expire stale fragments (SDK DataCache: 10s TTL).
+	for id, frag := range w.fragments {
+		if time.Since(frag.born) > 10*time.Second {
+			delete(w.fragments, id)
+		}
+	}
 	f := w.fragments[msgID]
 	if f == nil || f.sum != sum {
-		f = &fragment{sum: sum, parts: make([][]byte, sum)}
+		f = &fragment{sum: sum, parts: make([][]byte, sum), born: time.Now()}
 		w.fragments[msgID] = f
 	}
 	if seq >= 0 && seq < sum {
@@ -257,41 +325,57 @@ func (w *WSClient) reassemble(frame Frame) ([]byte, bool) {
 }
 
 func (w *WSClient) ack(conn *websocket.Conn, frame Frame, result map[string]any) {
+	// SDK: sendMessage({ ...data, headers: [...data.headers, biz_rt], payload })
+	// i.e. reuse the whole incoming frame (including Method=1 for data frames)
+	// and only change headers/payload. Changing Method to 0 makes the server
+	// treat the ack as a control frame and stop delivering events.
 	headers := append([]PBHeader(nil), frame.Headers...)
 	headers = append(headers, PBHeader{Key: "biz_rt", Value: "0"})
-	resultJSON, _ := json.Marshal(result)
-	payload, _ := json.Marshal(map[string]any{
-		"code": 200,
-		"data": base64.StdEncoding.EncodeToString(resultJSON),
-	})
+
+	respPayload := map[string]any{"code": 200}
+	if result != nil && len(result) > 0 {
+		resultJSON, _ := json.Marshal(result)
+		respPayload["data"] = base64.StdEncoding.EncodeToString(resultJSON)
+	}
+	payload, _ := json.Marshal(respPayload)
+
 	resp := Frame{
-		SeqID:   frame.SeqID,
-		LogID:   frame.LogID,
-		Service: frame.Service,
-		Method:  0,
-		Headers: headers,
-		Payload: payload,
+		SeqID:           frame.SeqID,
+		LogID:           frame.LogID,
+		Service:         frame.Service,
+		Method:          frame.Method,
+		Headers:         headers,
+		PayloadEncoding: frame.PayloadEncoding,
+		PayloadType:     frame.PayloadType,
+		Payload:         payload,
+		LogIDNew:        frame.LogIDNew,
 	}
 	_ = conn.WriteMessage(websocket.BinaryMessage, resp.Marshal())
 }
 
 func (w *WSClient) dispatch(payload []byte) {
 	var envelope struct {
-		Header struct {
-			EventType string `json:"event_type"`
-			EventID   string `json:"event_id"`
-		} `json:"header"`
-		Event map[string]any `json:"event"`
+		Header map[string]any `json:"header"`
+		Event  map[string]any `json:"event"`
 	}
 	if err := json.Unmarshal(payload, &envelope); err != nil {
 		return
 	}
-	typ := envelope.Header.EventType
+	typ, _ := envelope.Header["event_type"].(string)
 	if typ == "" {
 		return
 	}
+	// SDK EventDispatcher.parse flattens header and event into one object,
+	// so handlers can read event_id directly from the body.
+	body := make(map[string]any, len(envelope.Header)+len(envelope.Event))
+	for k, v := range envelope.Header {
+		body[k] = v
+	}
+	for k, v := range envelope.Event {
+		body[k] = v
+	}
 	select {
-	case w.events <- WSEvent{Type: typ, Body: envelope.Event}:
+	case w.events <- WSEvent{Type: typ, Body: body, Header: envelope.Header}:
 	default:
 	}
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/idealisan/opencode-lark-go/internal/feishu"
 	"github.com/idealisan/opencode-lark-go/internal/opencode"
+	"github.com/idealisan/opencode-lark-go/internal/types"
 )
 
 type Logger interface {
@@ -188,24 +189,21 @@ func (p *Poller) pollQuestions(ctx context.Context) {
 }
 
 // HandleAction processes a card button callback.
-func (p *Poller) HandleAction(ctx context.Context, action *struct {
-	Tag       string
-	Value     map[string]string
-	FormValue map[string]any
-}) map[string]any {
-	kind := action.Value["kind"]
+func (p *Poller) HandleAction(ctx context.Context, action *types.FeishuCardAction) map[string]any {
+	value := action.Action.Value
+	kind := value["kind"]
 	switch kind {
 	case "form":
 		answer := map[string]any{}
-		for k, v := range action.FormValue {
+		for k, v := range action.Action.FormValue {
 			answer[k] = v
 		}
-		if err := p.gateway.ReplyForm(ctx, action.Value["sessionID"], action.Value["id"], answer); err != nil {
+		if err := p.gateway.ReplyForm(ctx, value["sessionID"], value["id"], answer); err != nil {
 			return map[string]any{"toast": map[string]any{"content": "提交失败：" + err.Error(), "type": "error"}}
 		}
 		return map[string]any{"toast": map[string]any{"content": "已提交", "type": "success"}}
 	case "perm":
-		if err := p.gateway.ReplyPermission(ctx, action.Value["sessionID"], action.Value["id"], action.Value["decision"], ""); err != nil {
+		if err := p.gateway.ReplyPermission(ctx, value["sessionID"], value["id"], value["decision"], ""); err != nil {
 			return map[string]any{"toast": map[string]any{"content": "回复失败：" + err.Error(), "type": "error"}}
 		}
 		return map[string]any{"toast": map[string]any{"content": "已回复", "type": "success"}}
