@@ -22,6 +22,24 @@ func AttachmentsDir(cfg *config.Config) string {
 	return filepath.Join(cfg.DataDir, "attachments")
 }
 
+// ResolveMentions mirrors JS resolveMentionPlaceholders: replace @_user_N
+// placeholders with the mentioned user's name, and strip the bot's own mention.
+func ResolveMentions(text string, mentions []types.FeishuMention, botID string) string {
+	for _, m := range mentions {
+		if m.Key == "" {
+			continue
+		}
+		replacement := "@" + m.Name
+		if m.ID.OpenID == botID {
+			replacement = "" // strip the bot's own @ so the model doesn't see it
+		}
+		text = strings.ReplaceAll(text, m.Key, replacement)
+	}
+	// Collapse spaces left by stripped mentions.
+	text = strings.Join(strings.Fields(text), " ")
+	return text
+}
+
 // Prepare converts a Feishu message into prompt text and file:// attachments.
 func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 	messageID string, msg types.FeishuMessage) (string, []map[string]string, error) {
@@ -75,9 +93,80 @@ func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 		}
 		return "", files, nil
 	case "post":
-		return msg.Content, nil, nil
+		text, files, err := parsePost(ctx, cfg, client, messageID, msg.Content)
+		return text, files, err
 	}
 	return msg.Content, nil, nil
+}
+
+// parsePost extracts readable text and embedded images from a Feishu post.
+func parsePost(ctx context.Context, cfg *config.Config, client *feishu.Client, messageID, content string) (string, []map[string]string, error) {
+	var post map[string]struct {
+		Title   string `json:"title"`
+		Content [][]struct {
+			Tag      string `json:"tag"`
+			Text     string `json:"text"`
+			Href     string `json:"href"`
+			ImageKey string `json:"image_key"`
+		} `json:"content"`
+	}
+	if err := jsonUnmarshal([]byte(content), &post); err != nil {
+		return content, nil, nil
+	}
+	var lines []string
+	var files []map[string]string
+	for _, locale := range []string{"zh_cn", "en_us"} {
+		body, ok := post[locale]
+		if !ok {
+			continue
+		}
+		if body.Title != "" {
+			lines = append(lines, "**"+body.Title+"**")
+		}
+		for _, para := range body.Content {
+			var line strings.Builder
+			for _, elem := range para {
+				switch elem.Tag {
+				case "text":
+					line.WriteString(elem.Text)
+				case "a":
+					if elem.Href != "" {
+						line.WriteString("[" + elem.Text + "](" + elem.Href + ")")
+					} else {
+						line.WriteString(elem.Text)
+					}
+				case "img":
+					if elem.ImageKey == "" {
+						continue
+					}
+					data, filename, err := client.DownloadResource(ctx, messageID, elem.ImageKey, "image")
+					if err != nil || len(data) > maxAttachmentBytes {
+						continue
+					}
+					dir := AttachmentsDir(cfg)
+					_ = os.MkdirAll(dir, 0o755)
+					if filename == "" {
+						filename = elem.ImageKey + ".png"
+					}
+					filename = filepath.Base(filename)
+					path := filepath.Join(dir, filename)
+					if err := os.WriteFile(path, data, 0o644); err == nil {
+						abs, _ := filepath.Abs(path)
+						files = append(files, map[string]string{"uri": "file://" + abs, "name": filename})
+						line.WriteString("[图片]")
+					}
+				}
+			}
+			if line.Len() > 0 {
+				lines = append(lines, line.String())
+			}
+		}
+		break
+	}
+	if len(lines) == 0 && len(files) == 0 {
+		return content, nil, nil
+	}
+	return strings.Join(lines, "\n"), files, nil
 }
 
 func jsonUnmarshal(data []byte, v any) error {

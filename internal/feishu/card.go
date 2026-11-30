@@ -189,6 +189,14 @@ func (c *StreamingCard) content() string {
 	return string(data)
 }
 
+func tailText(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return "…" + string(r[len(r)-n:])
+}
+
 // countTags recursively counts card elements (Feishu caps at 200).
 func countTags(v any) int {
 	n := 0
@@ -236,7 +244,9 @@ func (c *StreamingCard) sync(force bool) {
 	ctx := context.Background()
 
 	// Element budget exceeded: seal the old card and continue in a new one.
-	if messageID != "" && count > 180 {
+	if messageID != "" && count > 180 && !c.sealed {
+		// Seal the old card with a truncation notice, then start a fresh card
+		// with only the tail of the text so we don't resend the oversized card.
 		sealed := map[string]any{
 			"schema": "2.0",
 			"config": map[string]any{"wide_screen_mode": true},
@@ -250,7 +260,10 @@ func (c *StreamingCard) sync(force bool) {
 		c.mu.Lock()
 		c.messageID = ""
 		c.sealed = true
+		c.fullText = tailText(c.fullText, 2000)
+		c.tools = nil
 		c.mu.Unlock()
+		content = c.content()
 	}
 
 	if messageID == "" {

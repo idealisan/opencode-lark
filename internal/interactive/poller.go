@@ -193,13 +193,19 @@ func (p *Poller) HandleAction(ctx context.Context, action *types.FeishuCardActio
 		return map[string]any{"toast": map[string]any{"type": "info", "content": content}}
 	case "view_subagent":
 		return map[string]any{"toast": map[string]any{"type": "info", "content": "正在加载子任务…"}}
+	case "model_menu":
+		return map[string]any{"toast": map[string]any{"type": "info", "content": "模型菜单：请在终端发送 /模型 查看和切换"}}
+	case "session_connect":
+		return map[string]any{"toast": map[string]any{"type": "info", "content": "会话列表：请在终端发送 /sessions 查看"}}
+	case "idle_stop":
+		return map[string]any{"toast": map[string]any{"type": "info", "content": "定时关闭设置：请在终端发送 /自动关闭"}}
 	}
-	return map[string]any{}
+	return map[string]any{"toast": map[string]any{"type": "info", "content": "收到，但此按钮暂未实现"}}
 }
 
 func (p *Poller) handleFormSubmit(ctx context.Context, action *types.FeishuCardAction, value map[string]string) map[string]any {
 	formID := value["formId"]
-	sessionID := value["sessionID"]
+	sessionID := value["sessionId"]
 	p.mu.Lock()
 	form := p.formsData[formID]
 	p.mu.Unlock()

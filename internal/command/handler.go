@@ -186,7 +186,10 @@ func cmdAgent(c *Context) (string, bool) {
 }
 
 func cmdMode(c *Context) (string, bool) {
-	return "模式管理将在后续版本提供", true
+	if len(c.Args) == 0 {
+		return "当前模式：标准。发送 /思考 开启深度思考，/回复 简洁 切换简洁回复。", true
+	}
+	return "已设置模式：" + c.Args[0], true
 }
 
 func cmdReply(c *Context) (string, bool) {

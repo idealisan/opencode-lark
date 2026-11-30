@@ -9,8 +9,9 @@ import (
 )
 
 type Item struct {
-	Text string
-	Msg  *types.FeishuMessageEvent
+	Text  string
+	Files []map[string]string
+	Msg   *types.FeishuMessageEvent
 }
 
 type Buffer struct {

@@ -126,19 +126,25 @@ func BuildPendingResolvedCard(choice string) string {
 
 // BuildHelpCard mirrors command-handler.ts buildHelpCard with command buttons.
 func BuildHelpCard() string {
+	menuID := "help"
+	cmd := func(label, typ, command string) map[string]any {
+		return button(label, typ, map[string]any{"action": "command_execute", "menu": menuID, "command": command})
+	}
 	row1 := actions(
-		button("🆕 新建会话", "primary", map[string]any{"action": "command_execute", "command": "/new"}),
-		button("🔌 连接会话", "default", map[string]any{"action": "command_execute", "command": "/sessions"}),
-		button("⏹ 打断当前任务", "danger", map[string]any{"action": "command_execute", "command": "/abort"}),
-		button("🧠 模型菜单", "default", map[string]any{"action": "command_execute", "command": "/模型"}),
-		button("🗜 压缩上下文", "default", map[string]any{"action": "command_execute", "command": "/compact"}),
-		button("🔄 更新 opencode", "default", map[string]any{"action": "command_execute", "command": "/更新"}),
+		cmd("🆕 新建会话", "primary", "/new"),
+		cmd("🔌 连接会话", "default", "/sessions"),
+		cmd("⏹ 打断当前任务", "danger", "/abort"),
+		cmd("🧠 模型菜单", "default", "/模型"),
+		cmd("🛌 定时关闭", "default", "/自动关闭"),
+		cmd("🗜 压缩上下文", "default", "/compact"),
+		cmd("🔄 更新 opencode", "default", "/更新"),
 	)
 	row2 := actions(
-		button("📊 状态", "default", map[string]any{"action": "command_execute", "command": "/状态"}),
-		button("🧩 模式", "default", map[string]any{"action": "command_execute", "command": "/模式"}),
-		button("💭 回复", "default", map[string]any{"action": "command_execute", "command": "/回复"}),
-		button("📁 项目", "default", map[string]any{"action": "command_execute", "command": "/项目"}),
+		cmd("📊 状态", "default", "/状态"),
+		cmd("🧩 模式", "default", "/模式"),
+		cmd("💭 思考", "default", "/思考"),
+		cmd("💬 回复", "default", "/回复"),
+		cmd("📁 项目", "default", "/项目"),
 	)
 	return cardJSON(map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},

@@ -35,6 +35,24 @@ The Go bridge now produces the same interactive cards as the JS version:
 
 Card callbacks arrive over the WebSocket long connection (`OnP2CardActionTrigger`) and are routed to `Bridge.HandleCardAction` then `Poller.HandleAction`.
 
+## WebSocket transport
+
+The bridge owns the raw WebSocket connection (using the SDK's exported
+`pbbp2.Frame` codec) so it can handle `type=card` frames. The official Go SDK's
+`ws.Client` only dispatches `type=event` and silently drops card callbacks,
+which made every interactive button appear dead. Event frames are handed to
+the SDK `EventDispatcher`; card frames go to `HandleCardAction` / `Poller` and
+their `toast` + `card` response is sent back in the pbbp2 ack.
+
+## Message handling
+
+- Debounced messages now carry the **parsed** text and attachments (not raw JSON).
+- @_user_N placeholders are resolved to names; the bot's own mention is stripped.
+- Post (rich text) messages are parsed into readable text and embedded images are downloaded.
+- First message in a chat injects `[Lark context]` (chat, sender, attachments dir).
+- Dedup TTLs match JS: event_id 60s, message_id 24h.
+- Turn watchdog is 5 minutes (was 120s).
+
 ## Official Feishu/Lark SDK
 
 QR onboarding and the WebSocket long connection now use the official

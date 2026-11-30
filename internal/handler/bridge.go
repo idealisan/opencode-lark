@@ -179,9 +179,17 @@ func (b *Bridge) HandleWebhookMessage(ctx context.Context, ev *types.FeishuMessa
 }
 
 func (b *Bridge) flushDebounced(key string, items []debounce.Item) {
-	// Use the last item's event as the representative message.
-	last := items[len(items)-1]
-	go b.processMessage(last.Msg)
+	// Merge parsed text (NOT raw JSON) and all attachments from the batch.
+	var text string
+	var files []map[string]string
+	for i, item := range items {
+		if i > 0 && item.Text != "" && text != "" {
+			text += "\n"
+		}
+		text += item.Text
+		files = append(files, item.Files...)
+	}
+	go b.processMessageWith(context.Background(), items[len(items)-1].Msg, text, files)
 }
 
 func (b *Bridge) Run(ctx context.Context, events <-chan opencode.Event) error {
@@ -256,10 +264,11 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	}
 	b.mu.Lock()
 	dup := false
-	if last, ok := b.dedup[ev.EventID]; ok && time.Since(last) < 10*time.Minute {
+	// Match JS MessageDedup TTLs: event_id 60s, message_id 24h.
+	if last, ok := b.dedup[ev.EventID]; ok && time.Since(last) < 60*time.Second {
 		dup = true
 	}
-	if last, ok := b.dedupMessage[ev.MessageID]; ok && time.Since(last) < 10*time.Minute {
+	if last, ok := b.dedupMessage[ev.MessageID]; ok && time.Since(last) < 24*time.Hour {
 		dup = true
 	}
 	if dup {
@@ -273,6 +282,16 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	text, files, err := media.Prepare(ctx, b.cfg, b.client, ev.MessageID, ev.Message)
 	if err != nil {
 		b.log.Warn("prepare media: %v", err)
+	}
+	// Replace @_user_N placeholders with names, strip our own mention.
+	text = media.ResolveMentions(text, ev.Mentions, b.botID)
+
+	// First message in this chat: send the command menu and inject Lark context.
+	firstGreeting := b.welcome.ShouldGreet(ev.ChatID, b.cfg.Feishu.AppID)
+	if firstGreeting {
+		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive", feishu.BuildHelpCard())
+		text = fmt.Sprintf("[Lark context] chat=%s sender=%s attachments=%s\n%s",
+			ev.ChatID, ev.Sender.SenderID.OpenID, media.AttachmentsDir(b.cfg), text)
 	}
 
 	b.mu.Lock()
@@ -291,7 +310,7 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	key := feishuKey(ev)
 
 	if sessionID == "" || files != nil {
-		b.debounce.Add(key, debounce.Item{Text: text, Msg: ev})
+		b.debounce.Add(key, debounce.Item{Text: text, Files: files, Msg: ev})
 		return
 	}
 	// If this session is already streaming a reply, queue instead of starting a
@@ -306,10 +325,6 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 		return
 	}
 	b.processMessageWith(ctx, ev, text, files)
-}
-
-func (b *Bridge) processMessage(ev *types.FeishuMessageEvent) {
-	_ = b.processMessageWith(context.Background(), ev, ev.Message.Content, nil)
 }
 
 func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessageEvent, text string, files []map[string]string) error {
@@ -360,11 +375,6 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	b.mu.Lock()
 	b.chatSession[ev.ChatID] = sessionID
 	b.mu.Unlock()
-
-	// Welcome menu on first message per chat/app.
-	if b.welcome.ShouldGreet(ev.ChatID, b.cfg.Feishu.AppID) {
-		_, _ = b.client.SendMessage(context.Background(), ev.ChatID, "interactive", feishu.BuildHelpCard())
-	}
 
 	concise := b.replyMode.Get(ev.ChatID)
 	card := b.newCard(ev.ChatID, concise)
@@ -421,7 +431,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 	unsub = b.listeners.Add(sessionID, func(payload map[string]any) {
 		// Any activity resets the turn-end watchdog (JS IDLE_CLOSE_MS = 120s).
 		if watchdog != nil {
-			watchdog.Reset(120 * time.Second)
+			watchdog.Reset(5 * time.Minute)
 		}
 		if payload["text"] != nil {
 			fullText = payload["text"].(string)
@@ -451,7 +461,7 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		}
 	})
 
-	watchdog = time.AfterFunc(120*time.Second, func() {
+	watchdog = time.AfterFunc(5*time.Minute, func() {
 		b.log.Warn("turn watchdog fired for session %s — closing card as interrupted", sessionID)
 		closeTurn("interrupted", "")
 	})
