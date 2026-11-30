@@ -168,6 +168,7 @@ func run(log *logging.Logger) error {
 
 	// Phase 5: bridge.
 	bridge := handler.New(cfg, gateway, client, ws, store, registry, log, botID)
+	bridge.SetSupervisor(sup)
 
 	// Card action callback: route to the form/question/permission handler.
 	poller := interactive.New(gateway, client, "", log)
@@ -200,6 +201,7 @@ func run(log *logging.Logger) error {
 	// Session observer for TUI-initiated sessions.
 	obs := session.NewObserver(gateway, log, func(id string) {
 		log.Info("observed external session: %s", id)
+		bridge.ForwardSession(context.Background(), id)
 	})
 	go obs.Run(ctx)
 	defer obs.Close()

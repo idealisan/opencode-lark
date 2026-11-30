@@ -117,6 +117,22 @@ func (s *Store) List(ctx context.Context) ([]types.SessionMapping, error) {
 	return out, rows.Err()
 }
 
+// FindBySession returns the chat mapping for a session started outside the bridge.
+func (s *Store) FindBySession(ctx context.Context, sessionID string) (string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT feishu_key FROM feishu_sessions WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err == nil {
+			return key, nil
+		}
+	}
+	return "", rows.Err()
+}
+
 // ValidateAndCleanupStale deletes mappings whose opencode session no longer exists.
 func (s *Store) ValidateAndCleanupStale(ctx context.Context, gateway interface {
 	GetSession(context.Context, string) (*opencode.Session, error)

@@ -78,7 +78,15 @@ func (h *Handler) Handle(c *Context) (string, bool) {
 }
 
 func cmdHelp(c *Context) (string, bool) {
-	return "可用命令：\n/new 新建会话\n/abort 中断当前执行\n/compact 压缩上下文\n/状态 查看会话状态\n/模型 切换模型\n/agent 切换 agent\n/回复 简洁回复模式\n/项目 切换项目目录\n/sessions 列出会话\n/connect 连接已有会话\n/更新 升级 opencode\n/自动关闭 设置空闲自动关闭\n/help 本帮助", true
+	var b strings.Builder
+	b.WriteString("可用命令：\n/new 新建会话\n/abort 中断当前执行\n/compact 压缩上下文\n/状态 查看会话状态\n/模型 切换模型\n/agent 切换 agent\n/回复 简洁回复模式\n/项目 切换项目目录\n/sessions 列出会话\n/connect 连接已有会话\n/更新 升级 opencode\n/自动关闭 设置空闲自动关闭\n/help 本帮助")
+	if cmds, err := c.Gateway.Commands(c.Ctx); err == nil && len(cmds) > 0 {
+		b.WriteString("\n\nopencode 命令：\n")
+		for _, cmd := range cmds {
+			fmt.Fprintf(&b, "- %s %s\n", cmd.Name, cmd.Description)
+		}
+	}
+	return b.String(), true
 }
 
 func cmdNew(c *Context) (string, bool) {
@@ -121,6 +129,9 @@ func cmdStatus(c *Context) (string, bool) {
 	}
 	if c.SessionID != "" {
 		fmt.Fprintf(&b, "当前会话：%s\n", c.SessionID)
+		if msgs, err := c.Gateway.Messages(c.Ctx, c.SessionID, 1, "desc"); err == nil {
+			fmt.Fprintf(&b, "历史消息：%d 条\n", len(msgs))
+		}
 	}
 	return b.String(), true
 }

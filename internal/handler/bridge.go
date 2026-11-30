@@ -22,6 +22,7 @@ import (
 	"github.com/idealisan/opencode-lark-go/internal/session"
 	"github.com/idealisan/opencode-lark-go/internal/streaming"
 	"github.com/idealisan/opencode-lark-go/internal/subagent"
+	"github.com/idealisan/opencode-lark-go/internal/supervisor"
 	"github.com/idealisan/opencode-lark-go/internal/types"
 	"github.com/idealisan/opencode-lark-go/internal/utils"
 	"github.com/idealisan/opencode-lark-go/internal/welcome"
@@ -53,6 +54,7 @@ type Bridge struct {
 	subagents *subagent.Tracker
 	registry  *feishu.CardRegistry
 	poller    *interactive.Poller
+	sup       *supervisor.Supervisor
 
 	mu          sync.Mutex
 	dedup       map[string]time.Time
@@ -85,6 +87,38 @@ func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
 
 // SetPoller attaches the interactive poller so cards go to the active chat.
 func (b *Bridge) SetPoller(p *interactive.Poller) { b.poller = p }
+
+// SetSupervisor attaches the server supervisor so activity delays idle stop.
+func (b *Bridge) SetSupervisor(s *supervisor.Supervisor) { b.sup = s }
+
+// ForwardSession relays a reply from a session started in the TUI (not by the
+// bridge) back to the Feishu chat it is bound to.
+func (b *Bridge) ForwardSession(ctx context.Context, sessionID string) {
+	if b.proc.IsOwned(sessionID) {
+		return
+	}
+	key, err := b.store.FindBySession(ctx, sessionID)
+	if err != nil || key == "" {
+		return
+	}
+	chatID := strings.SplitN(key, ":", 2)[0]
+	b.proc.Own(sessionID)
+	var full string
+	var unsub func()
+	unsub = b.listeners.Add(sessionID, func(payload map[string]any) {
+		if t, ok := payload["text"].(string); ok {
+			full = t
+			return
+		}
+		if payload["idle"] == true {
+			if full != "" {
+				b.sendText(chatID, full)
+			}
+			unsub()
+			b.proc.Unown(sessionID)
+		}
+	})
+}
 
 // HandleWebhookMessage lets the webhook server feed messages into the bridge.
 func (b *Bridge) HandleWebhookMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
@@ -175,9 +209,13 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 		b.log.Warn("prepare media: %v", err)
 	}
 
+	b.mu.Lock()
+	sessionID := b.chatSession[ev.ChatID]
+	b.mu.Unlock()
+
 	// Slash commands do not go to the model.
 	if strings.HasPrefix(strings.TrimSpace(text), "/") {
-		b.handleCommand(ctx, ev, text)
+		b.handleCommand(ctx, ev, text, sessionID)
 		return
 	}
 
@@ -185,12 +223,19 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 		b.poller.SetChatID(ev.ChatID)
 	}
 	key := feishuKey(ev)
-	b.mu.Lock()
-	sessionID := b.chatSession[ev.ChatID]
-	b.mu.Unlock()
 
 	if sessionID == "" || files != nil {
 		b.debounce.Add(key, debounce.Item{Text: text, Msg: ev})
+		return
+	}
+	// If this session is already streaming a reply, queue instead of starting a
+	// second concurrent turn that would mix two answers into one card.
+	b.mu.Lock()
+	_, busy := b.cards[ev.ChatID]
+	b.mu.Unlock()
+	if busy {
+		b.pending.Add(sessionID, text, ev.ChatID, ev)
+		b.sendText(ev.ChatID, "当前会话正在回复，已排队；完成后会自动继续。")
 		return
 	}
 	b.processMessageWith(ctx, ev, text, files)
@@ -288,6 +333,8 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 				}
 			}
 			b.progress.Stop(context.Background(), ev.MessageID)
+			// Send any files the agent produced during this turn.
+			_ = media.SendOutbound(context.Background(), b.cfg, b.client, ev.ChatID, media.ExtractPaths(fullText))
 			card.Close(final, status)
 			b.mu.Lock()
 			delete(b.cards, ev.ChatID)
@@ -306,6 +353,9 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		}
 	})
 
+	if b.sup != nil {
+		b.sup.Touch()
+	}
 	err = b.gateway.SendPrompt(ctx, sessionID, text, files)
 	if err != nil {
 		b.log.Error("send prompt: %v", err)
@@ -342,9 +392,9 @@ func (b *Bridge) sendText(chatID, text string) {
 	_, _ = b.client.SendMessage(context.Background(), chatID, "text", string(content))
 }
 
-func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent, text string) {
+func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent, text, sessionID string) {
 	reply, handled := b.commands.Handle(&command.Context{
-		Ctx: ctx, ChatID: ev.ChatID, Text: text, Gateway: b.gateway, Log: b.log,
+		Ctx: ctx, ChatID: ev.ChatID, SessionID: sessionID, Text: text, Gateway: b.gateway, Log: b.log,
 	})
 	if !handled {
 		return

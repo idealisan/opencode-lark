@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/idealisan/opencode-lark-go/internal/config"
@@ -81,6 +82,17 @@ func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
 
 func jsonUnmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
+}
+
+// ExtractPaths finds local file paths mentioned in agent output.
+func ExtractPaths(text string) []string {
+	re := regexp.MustCompile(`(?:file://)?(/[^\s"'` + "`" + `]+\.(?:png|jpe?g|gif|webp|pdf|zip|mp4|txt|md|json))`)
+	matches := re.FindAllString(text, -1)
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, strings.TrimPrefix(m, "file://"))
+	}
+	return out
 }
 
 // SendOutbound uploads agent-produced files and posts them as Feishu messages.

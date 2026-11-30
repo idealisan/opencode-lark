@@ -51,6 +51,13 @@ func NewProcessor() *Processor {
 func (p *Processor) Own(id string)   { p.mu.Lock(); p.owned[id] = true; p.mu.Unlock() }
 func (p *Processor) Unown(id string) { p.mu.Lock(); delete(p.owned, id); p.mu.Unlock() }
 
+// IsOwned reports whether a session was started by this bridge.
+func (p *Processor) IsOwned(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.owned[id]
+}
+
 func (p *Processor) isOwned(id string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
