@@ -275,9 +275,17 @@ func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessage
 		sessionID = mapping.SessionID
 		_ = b.store.Touch(key)
 	} else {
+		// Prefer any session already on the server. Listing without a directory
+		// filter (like JS listAllSessions) finds sessions started from the TUI
+		// or another cwd — filtering by our own cwd can hide them and force a
+		// createSession that the server rejects with 500.
 		sessions, err := b.gateway.ListSessions(ctx, "null")
+		if err != nil || len(sessions) == 0 {
+			sessions, err = b.gateway.ListAllSessions(ctx)
+		}
 		if err == nil && len(sessions) > 0 {
 			sessionID = sessions[0].ID
+			b.log.Info("reusing existing opencode session %s", sessionID)
 			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
 				Agent: sessions[0].Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true})
 		} else {

@@ -138,6 +138,20 @@ func (g *Gateway) ListSessions(ctx context.Context, parentID string) ([]Session,
 	return out, nil
 }
 
+// ListAllSessions lists sessions without a directory filter, mirroring the JS
+// listAllSessions(). Useful when the server's cwd differs from ours.
+func (g *Gateway) ListAllSessions(ctx context.Context) ([]Session, error) {
+	raw, err := g.request(ctx, http.MethodGet, "/api/session", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out []Session
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (g *Gateway) GetSession(ctx context.Context, id string) (*Session, error) {
 	raw, err := g.request(ctx, http.MethodGet, "/api/session/"+url.PathEscape(id), nil, nil)
 	if err != nil {
@@ -154,17 +168,19 @@ func (g *Gateway) GetSession(ctx context.Context, id string) (*Session, error) {
 }
 
 func (g *Gateway) CreateSession(ctx context.Context, title string) (*Session, error) {
-	body := map[string]any{
-		"location": map[string]string{"directory": g.directory},
-		"title":    title,
-	}
+	// The JS version's install runs as a service whose cwd matches the server,
+	// so `location.directory` is always valid. A standalone Go binary can be
+	// launched from any directory, and an explicit directory the server cannot
+	// resolve makes opencode return 500. Omit `location` entirely and let the
+	// server use its own cwd — verified to work on v2.4.2.
+	body := map[string]any{"title": title}
 	raw, err := g.request(ctx, http.MethodPost, "/api/session", nil, body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create session: %w", err)
 	}
 	var out Session
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode create session response: %w (body=%s)", err, string(raw))
 	}
 	return &out, nil
 }
