@@ -111,7 +111,11 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	if ev.Sender.SenderType == "app" {
 		return
 	}
-	if ev.ChatType == "group" && b.botID != "" {
+	if ev.ChatType == "group" {
+		if b.botID == "" {
+			b.log.Warn("bot open_id unavailable — ignoring group message to avoid replying to everything")
+			return
+		}
 		mentioned := false
 		for _, m := range ev.Mentions {
 			if m.ID.OpenID == b.botID {
@@ -178,7 +182,7 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 		card := b.cardFor(ev.ChatID)
 		if payload["text"] != nil {
 			fullText = payload["text"].(string)
-			card.AddText(payload["text"].(string))
+			card.SetText(fullText)
 			return
 		}
 		if payload["tool"] == true {
