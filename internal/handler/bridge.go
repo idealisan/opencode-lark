@@ -9,13 +9,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/idealisan/opencode-lark-go/internal/command"
 	"github.com/idealisan/opencode-lark-go/internal/config"
+	"github.com/idealisan/opencode-lark-go/internal/debounce"
 	"github.com/idealisan/opencode-lark-go/internal/feishu"
+	"github.com/idealisan/opencode-lark-go/internal/interactive"
+	"github.com/idealisan/opencode-lark-go/internal/media"
 	"github.com/idealisan/opencode-lark-go/internal/opencode"
+	"github.com/idealisan/opencode-lark-go/internal/pending"
+	"github.com/idealisan/opencode-lark-go/internal/progress"
+	"github.com/idealisan/opencode-lark-go/internal/replymode"
 	"github.com/idealisan/opencode-lark-go/internal/session"
 	"github.com/idealisan/opencode-lark-go/internal/streaming"
+	"github.com/idealisan/opencode-lark-go/internal/subagent"
 	"github.com/idealisan/opencode-lark-go/internal/types"
 	"github.com/idealisan/opencode-lark-go/internal/utils"
+	"github.com/idealisan/opencode-lark-go/internal/welcome"
 )
 
 type Logger interface {
@@ -35,29 +44,57 @@ type Bridge struct {
 	log     Logger
 	botID   string
 
-	mu        sync.Mutex
-	dedup     map[string]time.Time
-	cards     map[string]*feishu.StreamingCard
-	listeners *utils.Listeners
-	lastText  map[string]string
+	commands  *command.Handler
+	progress  *progress.Tracker
+	pending   *pending.Store
+	replyMode *replymode.Store
+	welcome   *welcome.Store
+	debounce  *debounce.Buffer
+	subagents *subagent.Tracker
+	registry  *feishu.CardRegistry
+	poller    *interactive.Poller
+
+	mu          sync.Mutex
+	dedup       map[string]time.Time
+	cards       map[string]*feishu.StreamingCard
+	listeners   *utils.Listeners
+	lastText    map[string]string
+	chatSession map[string]string
 }
 
 func New(cfg *config.Config, gateway *opencode.Gateway, client *feishu.Client,
-	ws *feishu.WSClient, store *session.Store, log Logger, botID string) *Bridge {
-	return &Bridge{
-		cfg:       cfg,
-		gateway:   gateway,
-		client:    client,
-		ws:        ws,
-		store:     store,
-		proc:      streaming.NewProcessor(),
-		log:       log,
-		botID:     botID,
-		dedup:     map[string]time.Time{},
-		cards:     map[string]*feishu.StreamingCard{},
-		listeners: utils.NewListeners(),
-		lastText:  map[string]string{},
+	ws *feishu.WSClient, store *session.Store, registry *feishu.CardRegistry, log Logger, botID string) *Bridge {
+	b := &Bridge{
+		cfg: cfg, gateway: gateway, client: client, ws: ws, store: store, registry: registry,
+		proc: streaming.NewProcessor(), log: log, botID: botID,
+		commands:    command.New(log),
+		progress:    progress.New(client, log),
+		pending:     pending.New(),
+		replyMode:   replymode.New(cfg),
+		welcome:     welcome.New(cfg),
+		subagents:   subagent.New(gateway),
+		dedup:       map[string]time.Time{},
+		cards:       map[string]*feishu.StreamingCard{},
+		listeners:   utils.NewListeners(),
+		lastText:    map[string]string{},
+		chatSession: map[string]string{},
 	}
+	b.debounce = debounce.New(time.Duration(cfg.MessageDebounceMs)*time.Millisecond, b.flushDebounced)
+	return b
+}
+
+// SetPoller attaches the interactive poller so cards go to the active chat.
+func (b *Bridge) SetPoller(p *interactive.Poller) { b.poller = p }
+
+// HandleWebhookMessage lets the webhook server feed messages into the bridge.
+func (b *Bridge) HandleWebhookMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
+	go b.onMessage(ctx, ev)
+}
+
+func (b *Bridge) flushDebounced(key string, items []debounce.Item) {
+	// Use the last item's event as the representative message.
+	last := items[len(items)-1]
+	go b.processMessage(last.Msg)
 }
 
 func (b *Bridge) Run(ctx context.Context, events <-chan opencode.Event) error {
@@ -73,8 +110,6 @@ func (b *Bridge) Run(ctx context.Context, events <-chan opencode.Event) error {
 				if ev := feishu.NormalizeMessage(wsEv.Body); ev != nil {
 					go b.onMessage(ctx, ev)
 				}
-			case "card.action.trigger":
-				// Card callbacks are handled by the webhook server when enabled.
 			}
 		}
 	}
@@ -89,16 +124,16 @@ func (b *Bridge) onEvent(ev opencode.Event) {
 			text := b.lastText[action.SessionID]
 			b.mu.Unlock()
 			b.listeners.Emit(action.SessionID, map[string]any{"text": text})
-
 		case streaming.ActTool:
 			b.listeners.Emit(action.SessionID, map[string]any{
 				"tool": true, "id": action.CallID, "name": action.ToolName,
 				"title": action.Title, "state": action.State,
 			})
-
 		case streaming.ActUsage:
 			b.listeners.Emit(action.SessionID, map[string]any{"usage": action.Usage})
-
+		case streaming.ActSubtask:
+			b.subagents.Add(action.CallID, action.Text, action.ToolName)
+			b.listeners.Emit(action.SessionID, map[string]any{"subagent": action.Text})
 		case streaming.ActSessionIdle:
 			b.listeners.Emit(action.SessionID, map[string]any{
 				"idle": true, "state": action.State, "error": action.Error,
@@ -113,7 +148,7 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	}
 	if ev.ChatType == "group" {
 		if b.botID == "" {
-			b.log.Warn("bot open_id unavailable — ignoring group message to avoid replying to everything")
+			b.log.Warn("bot open_id unavailable — ignoring group message")
 			return
 		}
 		mentioned := false
@@ -127,8 +162,6 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 			return
 		}
 	}
-
-	// Dedup by event/message id.
 	b.mu.Lock()
 	if last, ok := b.dedup[ev.EventID]; ok && time.Since(last) < 10*time.Minute {
 		b.mu.Unlock()
@@ -137,16 +170,45 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 	b.dedup[ev.EventID] = time.Now()
 	b.mu.Unlock()
 
-	text := extractText(ev.Message.Content)
-	if strings.TrimSpace(text) == "" {
+	text, files, err := media.Prepare(ctx, b.cfg, b.client, ev.MessageID, ev.Message)
+	if err != nil {
+		b.log.Warn("prepare media: %v", err)
+	}
+
+	// Slash commands do not go to the model.
+	if strings.HasPrefix(strings.TrimSpace(text), "/") {
+		b.handleCommand(ctx, ev, text)
 		return
 	}
 
+	if b.poller != nil {
+		b.poller.SetChatID(ev.ChatID)
+	}
+	key := feishuKey(ev)
+	b.mu.Lock()
+	sessionID := b.chatSession[ev.ChatID]
+	b.mu.Unlock()
+
+	if sessionID == "" || files != nil {
+		b.debounce.Add(key, debounce.Item{Text: text, Msg: ev})
+		return
+	}
+	b.processMessageWith(ctx, ev, text, files)
+}
+
+func (b *Bridge) processMessage(ev *types.FeishuMessageEvent) {
+	_ = b.processMessageWith(context.Background(), ev, ev.Message.Content, nil)
+}
+
+func (b *Bridge) processMessageWith(ctx context.Context, ev *types.FeishuMessageEvent, text string, files []map[string]string) error {
+	if strings.TrimSpace(text) == "" && len(files) == 0 {
+		return nil
+	}
 	key := feishuKey(ev)
 	mapping, err := b.store.Get(key)
 	if err != nil {
 		b.log.Warn("session lookup: %v", err)
-		return
+		return err
 	}
 	var sessionID string
 	if mapping != nil {
@@ -156,30 +218,37 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 		sessions, err := b.gateway.ListSessions(ctx, "null")
 		if err == nil && len(sessions) > 0 {
 			sessionID = sessions[0].ID
-			_ = b.store.Upsert(types.SessionMapping{
-				FeishuKey: key, SessionID: sessionID, Agent: sessions[0].Agent,
-				CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true,
-			})
+			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
+				Agent: sessions[0].Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(), IsBound: true})
 		} else {
 			s, err := b.gateway.CreateSession(ctx, "Feishu chat "+key)
 			if err != nil {
 				b.log.Error("create session: %v", err)
-				return
+				return err
 			}
 			sessionID = s.ID
-			_ = b.store.Upsert(types.SessionMapping{
-				FeishuKey: key, SessionID: sessionID, Agent: s.Agent,
-				CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli(),
-			})
+			_ = b.store.Upsert(types.SessionMapping{FeishuKey: key, SessionID: sessionID,
+				Agent: s.Agent, CreatedAt: time.Now().UnixMilli(), LastActive: time.Now().UnixMilli()})
 		}
 	}
 
-	// Register listener before sending the prompt so no delta is missed.
+	b.mu.Lock()
+	b.chatSession[ev.ChatID] = sessionID
+	b.mu.Unlock()
+
+	// Welcome menu on first message per chat/app.
+	if b.welcome.ShouldGreet(ev.ChatID, b.cfg.Feishu.AppID) {
+		b.sendText(ev.ChatID, "你好！发送 /help 查看可用命令。")
+	}
+
+	concise := b.replyMode.Get(ev.ChatID)
+	card := b.newCard(ev.ChatID, concise)
+	b.progress.Start(ctx, ev.MessageID)
+
 	b.proc.Own(sessionID)
 	var fullText string
 	var unsub func()
 	unsub = b.listeners.Add(sessionID, func(payload map[string]any) {
-		card := b.cardFor(ev.ChatID)
 		if payload["text"] != nil {
 			fullText = payload["text"].(string)
 			card.SetText(fullText)
@@ -192,6 +261,10 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 		}
 		if payload["usage"] != nil {
 			card.SetStatus("⏳ 运行中… · " + fmt.Sprint(payload["usage"]))
+			return
+		}
+		if payload["subagent"] != nil {
+			card.SetStatus("⏳ 运行中… · " + b.subagents.Summary(context.Background()))
 			return
 		}
 		if payload["idle"] == true {
@@ -214,32 +287,75 @@ func (b *Bridge) onMessage(ctx context.Context, ev *types.FeishuMessageEvent) {
 					final = "（无回复）"
 				}
 			}
+			b.progress.Stop(context.Background(), ev.MessageID)
 			card.Close(final, status)
 			b.mu.Lock()
 			delete(b.cards, ev.ChatID)
 			delete(b.lastText, sessionID)
+			delete(b.chatSession, ev.ChatID)
 			b.mu.Unlock()
+			if b.registry != nil {
+				b.registry.Unregister(ev.ChatID)
+			}
 			unsub()
 			b.proc.Unown(sessionID)
+			// Flush any queued prompts.
+			for _, item := range b.pending.Drain(sessionID) {
+				go b.processMessageWith(context.Background(), item.Msg, item.Text, nil)
+			}
 		}
 	})
 
-	if err := b.gateway.SendPrompt(ctx, sessionID, text, nil); err != nil {
+	err = b.gateway.SendPrompt(ctx, sessionID, text, files)
+	if err != nil {
 		b.log.Error("send prompt: %v", err)
+		// 404 self-healing: drop mapping and retry once.
+		if strings.Contains(err.Error(), "404") {
+			_ = b.store.Delete(key)
+			unsub()
+			b.proc.Unown(sessionID)
+			return b.processMessageWith(ctx, ev, text, files)
+		}
+		b.progress.Stop(context.Background(), ev.MessageID)
 		unsub()
 		b.proc.Unown(sessionID)
 	}
+	return err
 }
 
-func (b *Bridge) cardFor(chatID string) *feishu.StreamingCard {
+func (b *Bridge) newCard(chatID string, concise bool) *feishu.StreamingCard {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if c := b.cards[chatID]; c != nil {
 		return c
 	}
-	c := feishu.NewStreamingCard(b.client, chatID, false)
+	c := feishu.NewStreamingCard(b.client, chatID, concise)
+	if b.registry != nil {
+		c.SetRegistry(b.registry)
+	}
 	b.cards[chatID] = c
 	return c
+}
+
+func (b *Bridge) sendText(chatID, text string) {
+	content, _ := json.Marshal(map[string]string{"text": text})
+	_, _ = b.client.SendMessage(context.Background(), chatID, "text", string(content))
+}
+
+func (b *Bridge) handleCommand(ctx context.Context, ev *types.FeishuMessageEvent, text string) {
+	reply, handled := b.commands.Handle(&command.Context{
+		Ctx: ctx, ChatID: ev.ChatID, Text: text, Gateway: b.gateway, Log: b.log,
+	})
+	if !handled {
+		return
+	}
+	b.sendText(ev.ChatID, reply)
+	if strings.HasPrefix(text, "/回复") {
+		parts := strings.Fields(text)
+		if len(parts) > 1 {
+			b.replyMode.Set(ev.ChatID, parts[1] == "简洁")
+		}
+	}
 }
 
 func feishuKey(ev *types.FeishuMessageEvent) string {
@@ -250,14 +366,4 @@ func feishuKey(ev *types.FeishuMessageEvent) string {
 		return ev.ChatID + ":" + ev.MessageID
 	}
 	return ev.ChatID
-}
-
-func extractText(content string) string {
-	var obj struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal([]byte(content), &obj); err == nil && obj.Text != "" {
-		return obj.Text
-	}
-	return content
 }

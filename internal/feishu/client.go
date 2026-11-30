@@ -234,6 +234,12 @@ func (c *Client) AddReaction(ctx context.Context, messageID, emoji string) error
 	return err
 }
 
+func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID string) error {
+	_, err := c.request(ctx, http.MethodDelete,
+		"/im/v1/messages/"+url.PathEscape(messageID)+"/reactions/"+url.PathEscape(reactionID), nil, nil)
+	return err
+}
+
 type BotInfo struct {
 	OpenID  string `json:"open_id"`
 	AppName string `json:"app_name"`

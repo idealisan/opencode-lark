@@ -11,6 +11,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/idealisan/opencode-lark-go/internal/opencode"
 	"github.com/idealisan/opencode-lark-go/internal/types"
 )
 
@@ -114,6 +115,27 @@ func (s *Store) List(ctx context.Context) ([]types.SessionMapping, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// ValidateAndCleanupStale deletes mappings whose opencode session no longer exists.
+func (s *Store) ValidateAndCleanupStale(ctx context.Context, gateway interface {
+	GetSession(context.Context, string) (*opencode.Session, error)
+}) error {
+	mappings, err := s.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, m := range mappings {
+		session, err := gateway.GetSession(ctx, m.SessionID)
+		if err != nil {
+			// Network errors: keep the mapping conservatively.
+			continue
+		}
+		if session == nil {
+			_ = s.Delete(m.FeishuKey)
+		}
+	}
+	return nil
 }
 
 var _ = fmt.Sprintf

@@ -64,4 +64,15 @@ internal/session            SQLite 会话映射（modernc/sqlite，纯 Go）
 
 核心链路已实现：配置、网关、SSE、Feishu REST、WebSocket 长连接、消息去重、会话映射、流式卡片、优雅退出、初始化向导与二维码。
 
-未移植的高级功能（保留在原 TypeScript 实现中，可按需逐步补齐）：命令处理器、表单/问答轮询、子代理卡片、升级重启、心跳与定时任务、Webhook 服务。
+## 已移植的高级功能
+
+- `internal/command`：斜杠命令（/new /abort /compact /状态 /模型 /agent /回复 /项目 /sessions /connect /更新 /自动关闭 /help）
+- `internal/interactive`：form / permission / question 轮询 + Feishu 表单卡片 + 按钮回调回写
+- `internal/webhook`：`/feishu/webhook`、`/feishu/card/action`、`/health`，token 校验、3 秒应答
+- `internal/supervisor`：opencode 进程自动启停、pid 文件、空闲看门狗
+- `internal/media`：图片/文件消息下载、`file://` 附件、出站图片/文件上传
+- `internal/subagent`、`internal/cron`（定时任务+心跳）、`internal/upgrade`（重启标记）
+- `internal/replymode` / `internal/pending` / `internal/welcome` / `internal/debounce` / `internal/progress`
+- `internal/channel`：多账号 `.env.*` 交互式选择
+- 流式卡片：180 元素预算、封卡换卡、内容去重、`open-card.json` 状态与重启恢复
+- 会话：启动时 stale 校验、定时清理、404 自愈重建；模型上下文预热、SessionObserver

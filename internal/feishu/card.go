@@ -36,9 +36,19 @@ type StreamingCard struct {
 	textDirty bool
 	toolDirty bool
 
-	lastSync time.Time
-	done     chan struct{}
-	queue    chan struct{}
+	lastSync    time.Time
+	lastContent string
+	sealed      bool
+	registry    *CardRegistry
+	done        chan struct{}
+	queue       chan struct{}
+}
+
+// SetRegistry attaches a state registry for persistence and card sealing.
+func (c *StreamingCard) SetRegistry(r *CardRegistry) {
+	c.mu.Lock()
+	c.registry = r
+	c.mu.Unlock()
 }
 
 func NewStreamingCard(client *Client, chatID string, concise bool) *StreamingCard {
@@ -179,8 +189,31 @@ func (c *StreamingCard) content() string {
 	return string(data)
 }
 
+// countTags recursively counts card elements (Feishu caps at 200).
+func countTags(v any) int {
+	n := 0
+	switch x := v.(type) {
+	case map[string]any:
+		if _, ok := x["tag"]; ok {
+			n++
+		}
+		for _, val := range x {
+			n += countTags(val)
+		}
+	case []map[string]any:
+		for _, val := range x {
+			n += countTags(val)
+		}
+	case []any:
+		for _, val := range x {
+			n += countTags(val)
+		}
+	}
+	return n
+}
+
 // sync sends the card (create on first call, PATCH afterwards).
-// force bypasses the closed guard so Close() can flush the final state.
+// force bypasses the closed guard and content dedup so Close() flushes.
 func (c *StreamingCard) sync(force bool) {
 	c.lock()
 	defer c.unlock()
@@ -189,14 +222,37 @@ func (c *StreamingCard) sync(force bool) {
 	closed := c.closed
 	messageID := c.messageID
 	chatID := c.chatID
+	elements := c.buildElements()
+	count := countTags(elements)
 	content := c.content()
+	last := c.lastContent
 	c.lastSync = time.Now()
+	registry := c.registry
 	c.mu.Unlock()
 
 	if closed && !force {
 		return
 	}
 	ctx := context.Background()
+
+	// Element budget exceeded: seal the old card and continue in a new one.
+	if messageID != "" && count > 180 {
+		sealed := map[string]any{
+			"schema": "2.0",
+			"config": map[string]any{"wide_screen_mode": true},
+			"body": map[string]any{"elements": []map[string]any{
+				{"tag": "markdown", "content": "（内容较长，续见下一条卡片）"},
+			}},
+		}
+		data, _ := json.Marshal(sealed)
+		_ = c.client.UpdateMessage(ctx, messageID, string(data))
+		messageID = ""
+		c.mu.Lock()
+		c.messageID = ""
+		c.sealed = true
+		c.mu.Unlock()
+	}
+
 	if messageID == "" {
 		id, err := c.client.SendMessage(ctx, chatID, "interactive", content)
 		if err != nil {
@@ -204,10 +260,21 @@ func (c *StreamingCard) sync(force bool) {
 		}
 		c.mu.Lock()
 		c.messageID = id
+		c.lastContent = content
 		c.mu.Unlock()
+		if registry != nil {
+			registry.Update(chatID, id)
+			registry.Register(c)
+		}
+		return
+	}
+	if !force && content == last {
 		return
 	}
 	_ = c.client.UpdateMessage(ctx, messageID, content)
+	c.mu.Lock()
+	c.lastContent = content
+	c.mu.Unlock()
 }
 
 func (c *StreamingCard) lock()   { <-c.queue }

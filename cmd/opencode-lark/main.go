@@ -4,7 +4,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,18 +16,24 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/idealisan/opencode-lark-go/internal/channel"
 	"github.com/idealisan/opencode-lark-go/internal/cli"
 	"github.com/idealisan/opencode-lark-go/internal/config"
+	"github.com/idealisan/opencode-lark-go/internal/cron"
 	"github.com/idealisan/opencode-lark-go/internal/feishu"
 	"github.com/idealisan/opencode-lark-go/internal/handler"
+	"github.com/idealisan/opencode-lark-go/internal/interactive"
 	"github.com/idealisan/opencode-lark-go/internal/logging"
 	"github.com/idealisan/opencode-lark-go/internal/opencode"
 	"github.com/idealisan/opencode-lark-go/internal/session"
+	"github.com/idealisan/opencode-lark-go/internal/supervisor"
+	"github.com/idealisan/opencode-lark-go/internal/types"
+	"github.com/idealisan/opencode-lark-go/internal/upgrade"
+	"github.com/idealisan/opencode-lark-go/internal/webhook"
 )
 
 func main() {
 	log := logging.New("opencode-lark")
-	// `init` only configures; it never starts the bridge.
 	for _, arg := range os.Args[1:] {
 		if arg == "init" {
 			if err := cli.RunWizard(context.Background()); err != nil {
@@ -42,7 +50,6 @@ func main() {
 	}
 }
 
-// loadEnvFile reads KEY=VALUE lines without overriding existing env vars.
 func loadEnvFile(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -72,40 +79,14 @@ func loadEnvFile(path string) error {
 	return scanner.Err()
 }
 
-// pickEnv returns the most recent ~/.config/opencode-lark/.env.* file.
-func pickEnv() string {
-	dir := config.ConfigDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-	var chosen string
-	var latest time.Time
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, ".env.") || len(name) <= 5 {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		if chosen == "" || info.ModTime().After(latest) {
-			chosen = filepath.Join(dir, name)
-			latest = info.ModTime()
-		}
-	}
-	return chosen
-}
-
 func run(log *logging.Logger) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Phase 0: environment and config.
-	if p := pickEnv(); p != "" {
-		if err := loadEnvFile(p); err != nil {
-			log.Warn("load env %s: %v", p, err)
+	// Phase 0: account selection and env loading.
+	if account := channel.New().Pick(); account != nil {
+		if err := loadEnvFile(account.FilePath); err != nil {
+			log.Warn("load env %s: %v", account.FilePath, err)
 		}
 	}
 	cfg, err := config.Load("")
@@ -113,13 +94,12 @@ func run(log *logging.Logger) error {
 		return err
 	}
 	if cfg.Feishu.AppID == "" || cfg.Feishu.AppSecret == "" {
-		// First run: prompt interactively when attached to a terminal.
 		if term.IsTerminal(int(syscall.Stdin)) {
 			if err := cli.RunWizard(ctx); err != nil {
 				return err
 			}
-			if p := pickEnv(); p != "" {
-				_ = loadEnvFile(p)
+			if account := channel.New().Pick(); account != nil {
+				_ = loadEnvFile(account.FilePath)
 			}
 			cfg, err = config.Load("")
 			if err != nil {
@@ -132,13 +112,22 @@ func run(log *logging.Logger) error {
 	}
 	log.Info("platform: %s", cfg.Feishu.Domain)
 
-	// Phase 1: opencode gateway.
 	serverURL := strings.ReplaceAll(cfg.Opencode.URL, "localhost", "127.0.0.1")
 	gateway := opencode.NewGateway(serverURL, cfg.Opencode.Username, cfg.Opencode.Password, cfg.Opencode.CWD)
-	if err := gateway.Ping(ctx); err != nil {
-		return fmt.Errorf("cannot reach opencode server at %s: %w (check OPENCODE_SERVER_PASSWORD)", serverURL, err)
+
+	// Phase 1: server supervisor (starts opencode on demand).
+	sup := supervisor.New(supervisor.Config{
+		Command:       cfg.Opencode.Server.Command,
+		Args:          cfg.Opencode.Server.Args,
+		PIDFile:       filepath.Join(cfg.DataDir, "opencode-server.pid"),
+		StateFile:     filepath.Join(cfg.DataDir, "autostop.json"),
+		IdleTimeoutMs: int64(cfg.Opencode.Server.IdleTimeoutMs),
+		Gateway:       gateway, Log: log,
+	})
+	defer sup.Close()
+	if !sup.EnsureRunning(ctx) {
+		log.Warn("opencode server not reachable — will retry on demand")
 	}
-	log.Info("connected to opencode server at %s", serverURL)
 
 	// Phase 2: database.
 	store, err := session.Open(cfg.DataDir)
@@ -146,8 +135,10 @@ func run(log *logging.Logger) error {
 		return err
 	}
 	defer store.Close()
+	_ = store.ValidateAndCleanupStale(ctx, gateway)
+	_ = store.Cleanup(30 * time.Minute)
 
-	// Phase 3: Feishu client.
+	// Phase 3: Feishu client and bot identity.
 	client := feishu.NewClient(cfg.Feishu.AppID, cfg.Feishu.AppSecret, cfg.Feishu.Domain, feishu.WithLogger(log))
 	botID := ""
 	if info, err := client.GetBotInfo(ctx); err == nil {
@@ -157,11 +148,17 @@ func run(log *logging.Logger) error {
 		log.Warn("get bot info: %v — group @mention filtering disabled", err)
 	}
 
-	// Phase 4: SSE event stream.
+	// Restore cards left open by a previous process.
+	registry := feishu.NewCardRegistry(cfg.DataDir)
+	defer registry.Close()
+	registry.Restore(ctx, client)
+	upgrade.AnnounceRestart(ctx, cfg, client)
+
+	// Phase 4: event streams.
 	var lastEventID string
 	events := gateway.SubscribeEvents(ctx, &lastEventID)
+	go gateway.WarmModelLimits(ctx)
 
-	// Phase 5: Feishu WebSocket long connection.
 	ws := feishu.NewWSClient(client)
 	go func() {
 		if err := ws.Run(ctx); err != nil && ctx.Err() == nil {
@@ -169,8 +166,43 @@ func run(log *logging.Logger) error {
 		}
 	}()
 
-	// Phase 6: bridge.
-	bridge := handler.New(cfg, gateway, client, ws, store, log, botID)
+	// Phase 5: bridge.
+	bridge := handler.New(cfg, gateway, client, ws, store, registry, log, botID)
+
+	// Card action callback: route to the form/question/permission handler.
+	poller := interactive.New(gateway, client, "", log)
+	bridge.SetPoller(poller)
+	go poller.Run(ctx)
+	defer poller.Close()
+
+	hook := webhook.New(cfg.Feishu.VerificationToken, cfg.Feishu.WebhookPort,
+		func(c context.Context, ev *types.FeishuMessageEvent) {
+			bridge.HandleWebhookMessage(c, ev)
+		},
+		func(c context.Context, a *types.FeishuCardAction) map[string]any {
+			return poller.HandleAction(c, &struct {
+				Tag       string
+				Value     map[string]string
+				FormValue map[string]any
+			}{Tag: a.Action.Tag, Value: a.Action.Value, FormValue: a.Action.FormValue})
+		})
+	go func() {
+		if err := hook.Start(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("webhook server: %v", err)
+		}
+	}()
+
+	// Cron + heartbeat.
+	cronSvc := cron.New(cfg, gateway, client, log)
+	cronSvc.Run(ctx)
+	defer cronSvc.Close()
+
+	// Session observer for TUI-initiated sessions.
+	obs := session.NewObserver(gateway, log, func(id string) {
+		log.Info("observed external session: %s", id)
+	})
+	go obs.Run(ctx)
+	defer obs.Close()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -181,6 +213,9 @@ func run(log *logging.Logger) error {
 		ws.Close()
 	}()
 
-	log.Info("bridge running")
+	log.Info("bridge running (webhook :%d)", cfg.Feishu.WebhookPort)
 	return bridge.Run(ctx, events)
 }
+
+var _ = base64.StdEncoding
+var _ = http.MethodGet

@@ -1,0 +1,128 @@
+// Package media handles Feishu file/image attachments.
+package media
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/idealisan/opencode-lark-go/internal/config"
+	"github.com/idealisan/opencode-lark-go/internal/feishu"
+	"github.com/idealisan/opencode-lark-go/internal/types"
+)
+
+const maxAttachmentBytes = 50 * 1024 * 1024
+
+// AttachmentsDir returns the canonical attachment directory.
+func AttachmentsDir(cfg *config.Config) string {
+	return filepath.Join(cfg.DataDir, "attachments")
+}
+
+// Prepare converts a Feishu message into prompt text and file:// attachments.
+func Prepare(ctx context.Context, cfg *config.Config, client *feishu.Client,
+	messageID string, msg types.FeishuMessage) (string, []map[string]string, error) {
+	var obj struct {
+		Text string `json:"text"`
+	}
+	if err := jsonUnmarshal([]byte(msg.Content), &obj); err == nil && obj.Text != "" {
+		return obj.Text, nil, nil
+	}
+	switch msg.MessageType {
+	case "image", "file":
+		var meta struct {
+			ImageKey string `json:"image_key"`
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if err := jsonUnmarshal([]byte(msg.Content), &meta); err != nil {
+			return "", nil, err
+		}
+		key, typ := meta.FileKey, "file"
+		if meta.ImageKey != "" {
+			key, typ = meta.ImageKey, "image"
+		}
+		if key == "" {
+			return "", nil, fmt.Errorf("no attachment key")
+		}
+		data, filename, err := client.DownloadResource(ctx, messageID, key, typ)
+		if err != nil {
+			return "", nil, err
+		}
+		if len(data) > maxAttachmentBytes {
+			return "", nil, fmt.Errorf("attachment too large: %d bytes", len(data))
+		}
+		dir := AttachmentsDir(cfg)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", nil, err
+		}
+		if filename == "" {
+			filename = key + ".bin"
+		}
+		filename = filepath.Base(filename)
+		path := filepath.Join(dir, filename)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			return "", nil, err
+		}
+		abs, _ := filepath.Abs(path)
+		uri := "file://" + abs
+		files := []map[string]string{{"uri": uri, "name": filename}}
+		if typ == "image" {
+			return "", files, nil
+		}
+		return "", files, nil
+	case "post":
+		return msg.Content, nil, nil
+	}
+	return msg.Content, nil, nil
+}
+
+func jsonUnmarshal(data []byte, v any) error {
+	return json.Unmarshal(data, v)
+}
+
+// SendOutbound uploads agent-produced files and posts them as Feishu messages.
+func SendOutbound(ctx context.Context, cfg *config.Config, client *feishu.Client, chatID string, paths []string) error {
+	dir, err := filepath.Abs(AttachmentsDir(cfg))
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil || !strings.HasPrefix(abs, dir) {
+			continue // path traversal guard
+		}
+		data, err := os.ReadFile(abs)
+		if err != nil {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(abs))
+		name := filepath.Base(abs)
+		if isImage(ext) {
+			key, err := client.UploadImage(ctx, name, data, "message")
+			if err != nil {
+				continue
+			}
+			content, _ := json.Marshal(map[string]any{"image_key": key})
+			_, _ = client.SendMessage(ctx, chatID, "image", string(content))
+		} else {
+			key, err := client.UploadFile(ctx, name, data, "stream")
+			if err != nil {
+				continue
+			}
+			content, _ := json.Marshal(map[string]any{"file_key": key, "file_name": name})
+			_, _ = client.SendMessage(ctx, chatID, "file", string(content))
+		}
+	}
+	return nil
+}
+
+func isImage(ext string) bool {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
+		return true
+	}
+	return false
+}
