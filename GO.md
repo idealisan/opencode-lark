@@ -1,6 +1,6 @@
 # Go implementation — technical notes
 
-User-facing documentation lives in [README.md](README.md) (English) and [README.zh-CN.md](README.zh-CN.md). This file records implementation-level details that are useful when maintaining the Go code.
+User-facing documentation lives in [README.md](README.md) (English) and [README.zh-CN.md](README.zh-CN.md). This file records implementation-level details that are useful when maintaining the Go code. Architecture and extension points are in [AGENTS.md](AGENTS.md).
 
 ## Build
 
@@ -24,13 +24,13 @@ All builds are static (`CGO_ENABLED=0`). `internal/supervisor` is split into `pr
 
 ## Interactive cards
 
-The Go bridge now produces the same interactive cards as the JS version:
+The Go bridge produces interactive cards equivalent to the original TypeScript version:
 
 - **Help / welcome card** (`BuildHelpCard`) with command buttons (`command_execute` callbacks)
 - **Pending-prompt card** (`BuildPendingPromptCard`) with queue / interrupt / cancel buttons
-- **Form card** (`BuildFormCard`) with single-choice button rows, `select_static` / `multi_select_static` / `input` + submit, matching the JS field names (`action: form_submit`, `sessionId`, `formId`, `field`, `choice`)
+- **Form card** (`BuildFormCard`) with single-choice button rows, `select_static` / `multi_select_static` / `input` + submit, matching the original field names (`action: form_submit`, `sessionId`, `formId`, `field`, `choice`)
 - **Permission card** with once / always / reject buttons (`permission_reply`)
-- **Callback responses** mirroring `interactive-card-response.ts`: toast + updated card
+- **Callback responses**: toast + updated card
 - **Answered / resolved cards** for forms, permissions and pending prompts
 
 Card callbacks arrive over the WebSocket long connection (`OnP2CardActionTrigger`) and are routed to `Bridge.HandleCardAction` then `Poller.HandleAction`.
@@ -46,11 +46,11 @@ their `toast` + `card` response is sent back in the pbbp2 ack.
 
 ## Message handling
 
-- Debounced messages now carry the **parsed** text and attachments (not raw JSON).
+- Debounced messages carry the **parsed** text and attachments (not raw JSON).
 - @_user_N placeholders are resolved to names; the bot's own mention is stripped.
 - Post (rich text) messages are parsed into readable text and embedded images are downloaded.
 - First message in a chat injects `[Lark context]` (chat, sender, attachments dir).
-- Dedup TTLs match JS: event_id 60s, message_id 24h.
+- Dedup TTLs: event_id 60s, message_id 24h; card callbacks use a separate 5-minute event_id map.
 - Turn watchdog is 5 minutes (was 120s).
 
 ## Official Feishu/Lark SDK
@@ -67,7 +67,8 @@ The 32-bit `linux/arm` build needs an upstream `math.MaxInt64` overflow in
 it runs `go mod vendor`, replaces the constant in
 `vendor/github.com/larksuite/oapi-sdk-go/v3/service/drive/v1/api_ext.go`
 with `int(^uint(0) >> 1)`, drops the now-unused `math` import, then builds.
-There is no separate `patch-sdk-arm.sh` script in the release path.
+The standalone `scripts/patch-sdk-arm.sh` is for local use only and is not part
+of the release path.
 
 ## Protocol compatibility
 
@@ -78,7 +79,7 @@ There is no separate `patch-sdk-arm.sh` script in the release path.
 - `session.tool.input.started` carries the tool name; later tool events only carry an id, so the `id → name` mapping is cached.
 - Feishu cards are `schema: "2.0"` interactive messages patched in place at `/im/v1/messages/{id}`.
 - The card is capped at 180 elements; overflow seals the old card and continues in a new one.
-- SQLite uses `modernc.org/sqlite` (pure Go). Table `feishu_sessions` matches the TypeScript version, including the `is_bound` migration.
+- SQLite uses `modernc.org/sqlite` (pure Go). Table `feishu_sessions` preserves the original schema (including the `is_bound` migration) for compatibility.
 
 ## Module layout
 
@@ -120,12 +121,12 @@ Under the data directory (default `./data`): `sessions.db`, `open-card.json`, `r
 - On shutdown the idle watchdog always stops; the opencode server is terminated only when `ActiveStatuses` is empty. Open cards are restored as "interrupted" on the next start, and a second signal forces an immediate exit.
 - Parsed but not consumed (kept for compatibility): `defaultAgent`, `feishu.encryptKey`, `progress.maxDebounceMs`. `progress.debounceMs` (default 800 ms) sets the delay before the "Typing" reaction.
 
-## Known differences from the TypeScript version
+## Known differences from the original TypeScript version (`legacy-js`)
 
-- Deduplication uses two in-memory maps (`event_id` 60s, `message_id` 24h, matching the JS TTLs) rather than SQLite; card callbacks use a separate 5-minute `event_id` map. State is lost on restart.
-- Environment variables override config-file values; the TS version only uses env when no config file exists.
+- Deduplication uses two in-memory maps (event_id 60s, message_id 24h, 60s / 24h TTLs) rather than SQLite; card callbacks use a separate 5-minute `event_id` map. State is lost on restart.
+- Environment variables override config-file values; the original TS version only used env when no config file existed.
 - Logging uses `LOG_LEVEL` / `LOG_FORMAT=json` instead of `OHMYOPENCLAW_LOG_LEVEL`.
-- Markdown conversion covers the main rules but not every edge case of the TS adapter.
+- Markdown conversion covers the main rules but not every edge case of the original adapter.
 - `ReplyQuestion` and `GetForm` gateway methods exist but are not called; questions are handled through form polling.
 
 ## Runtime verification

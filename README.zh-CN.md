@@ -2,7 +2,7 @@
 
 **单二进制桥接器**：把飞书 / Lark 群聊与本地 [opencode](https://github.com/opencode-ai/opencode) 服务连起来。群里发的消息作为 prompt 送进 opencode，agent 的回复流式更新到同一张飞书交互卡片里。
 
-当前分支是 **Go 重写版**，不依赖 Bun / Node.js / CGO，只有一个静态可执行文件。
+本项目不依赖 Bun / Node.js / CGO，只有一个静态可执行文件。原 TypeScript/Bun 实现保留在 [`legacy-js`](https://github.com/idealisan/opencode-lark/tree/legacy-js) 分支，不再继续开发。
 
 ## 功能
 
@@ -23,12 +23,12 @@
 | macOS | ✅ | ✅ | — |
 | Linux | ✅ | ✅ | ✅ |
 
-每个二进制都有 `.sha256` 校验文件。Release 里也提供 JS 源码包，但本分支文档只讲 Go 版。
+每个二进制都有 `.sha256` 校验文件。
 
 ## 一键安装（Linux / macOS）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/main/install.sh | bash
 ```
 
 安装脚本会从 GitHub Releases 下载对应平台的静态二进制、运行 `opencode-lark init`，并安装 systemd **用户**服务。桥接本身不需要 Bun / Node.js。常用变量：
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.
 需要 **Go 1.27+**。
 
 ```bash
-git clone -b go https://github.com/idealisan/opencode-lark.git
+git clone https://github.com/idealisan/opencode-lark.git
 cd opencode-lark
 make build          # → ./opencode-lark（静态链接，约 11–12 MB）
 make vet            # 静态检查
@@ -178,6 +178,8 @@ agent 侧
 
 协议要点：opencode v2 的 API 在 `/api` 下并使用 Basic auth；`sendPrompt` 发送 `text` 字段（不是 `prompt`）；SSE 负载取 `data ?? properties`；一轮结束信号是 `session.execution.succeeded`，`session.usage.updated` 是每一步都会发。飞书卡片是 `schema: "2.0"` 的交互消息，通过 PATCH `/im/v1/messages/{id}` 原地更新。
 
+完整架构见 [AGENTS.md](AGENTS.md)，实现细节见 [GO.md](GO.md)。
+
 ## 开发
 
 ```bash
@@ -194,4 +196,4 @@ go build ./...                # 编译所有包（不运行）
 - 卡片上限 180 个元素，超长回复会自动续到新卡片。
 - `defaultAgent`、`feishu.encryptKey` 仅解析未消费（兼容旧配置）：切换 agent 请用 `/agent`；事件加密尚未实现，建议用长连接模式。`progress.debounceMs`（默认 800 毫秒）控制 "Typing" 表情出现的延迟；`maxDebounceMs` 未使用。
 - 关闭时只有在没有活跃会话的情况下才会停止 opencode server；未关闭的卡片会保存，下次启动标记为“已中断”。第二次 `SIGINT` / `SIGTERM` 强制立即退出。
-- 本分支文档只覆盖 Go 版；TypeScript 实现在 `main` 分支。
+- 原 TypeScript/Bun 实现保留在 `legacy-js` 分支；`main` 为 Go 版。

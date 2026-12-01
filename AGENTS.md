@@ -1,120 +1,130 @@
-# AGENTS.md — opencode-lark
+# AGENTS.md — opencode-lark (Go)
 
 Architecture guide for contributors. Covers module layout, key abstractions, data flow, and how to extend the system.
 
 ## What This Project Does
 
-`opencode-lark` bridges Feishu group chats with opencode TUI sessions. Messages sent in Feishu flow into opencode as if typed in the terminal. Agent replies stream back to Feishu — `StreamingBridge` accumulates `TextDelta` events and updates one Feishu interactive message in place (with serialized delivery to avoid rate limits). The card body is a chronological list of blocks — text runs and tool panels — following the ZCode reference implementation.
+`opencode-lark` is a **single-binary bridge** between Feishu/Lark group chats and
+a local [opencode](https://github.com/opencode-ai/opencode) server. Messages sent
+in a chat flow into opencode as prompts; the agent's reply streams back into one
+Feishu interactive card that is updated in place. There is no Bun / Node.js /
+CGO dependency — just one static executable.
 
 ```
 Feishu client
-    ↕  WebSocket (long-lived)
+    ↕  WebSocket long connection (or webhook)
 Feishu Open Platform
     ↕  WebSocket / Webhook
-opencode-lark  (this project)
+opencode-lark  (this project, one Go binary)
     ↕  HTTP API + SSE
-opencode server  (localhost:4096)
-    ↕  stdin/stdout
+opencode server  (localhost:4096, optionally supervised)
+    ↕  stdio
 opencode TUI
 ```
+
+The Go implementation lives on `main`. The original TypeScript/Bun
+implementation is preserved on the `legacy-js` branch and is no longer
+developed here.
 
 ---
 
 ## Module Map
 
 ```
-src/
-├── index.ts         Entry point, 9-phase startup + graceful shutdown
-├── types.ts         Shared type definitions
-├── channel/         ChannelPlugin interface, ChannelManager, FeishuPlugin
-├── cli/             Setup wizard + Feishu QR onboarding (device-code flow)
-├── feishu/          Feishu REST client, WebSocket, message dedup, markdown adapter
-├── handler/         MessageHandler (inbound pipeline) + StreamingBridge (SSE → cards)
-├── opencode/        OpencodeGateway (the only opencode access point) + event payload helper
-├── session/         TUI session discovery, thread→session mapping, progress cards
-├── streaming/       EventProcessor (SSE parsing), SessionObserver, SubAgentTracker
-├── cron/            CronService (scheduled jobs) + HeartbeatService
-└── utils/           Config loader, logger, SQLite init, EventListenerMap, paths helper
+cmd/opencode-lark/main.go    entry point: account/env, config, wiring, shutdown
+
+agent side
+  internal/opencode          HTTP gateway + SSE + form/question/permission/command
+  internal/command           slash commands
+  internal/interactive       form/permission/question polling + card actions
+  internal/subagent          sub-task tracking
+  internal/supervisor        opencode process lifecycle (Unix/Windows split)
+  internal/cron              scheduled jobs and heartbeat
+
+chat side
+  internal/feishu            REST, cards, Markdown, WebSocket (protobuf pbbp2), card registry
+  internal/webhook           HTTP callback server
+  internal/channel           multi-account selection
+  internal/media             attachment download and upload
+  internal/progress          "thinking" reaction
+
+shared
+  internal/handler           message routing, streaming cards, 404 self-healing, queue
+  internal/streaming         SSE event → action
+  internal/session           SQLite mapping, stale validation, observer
+  internal/config, logging, types, utils
+  internal/replymode, pending, welcome, debounce, upgrade
 ```
 
 ---
 
 ## Key Abstractions
 
-### ChannelPlugin (`src/channel/types.ts`)
+### `handler.Bridge` (`internal/handler/bridge.go`)
 
-The core extension contract. Any chat platform (Slack, Discord, etc.) implements this interface to plug into `ChannelManager`.
+The central coordinator. Owns inbound message handling (`HandleWebhookMessage`,
+`HandleWSMessage`), card actions (`HandleCardAction`), outbound event processing
+(`Run`) and the reply queue. It is the only place that wires the agent side to
+the chat side; new features are usually attached here via `SetSupervisor`,
+`SetPoller`, etc.
 
-```typescript
-interface ChannelPlugin {
-  id: ChannelId           // e.g. "feishu"
-  meta: ChannelMeta       // label + description
-  config: ChannelConfigAdapter      // list accounts, resolve credentials
-  gateway?: ChannelGatewayAdapter   // start/stop connections
-  messaging?: ChannelMessagingAdapter  // normalize inbound, format outbound
-  outbound?: ChannelOutboundAdapter    // sendText, sendCard
-  streaming?: ChannelStreamingAdapter  // createStreamingSession, coalesceUpdates
-  threading?: ChannelThreadingAdapter  // resolveThread, mapSession, getSession
-}
-```
-
-All adapters except `config` are optional. Implement only what your channel needs.
-
-### OpencodeGateway (`src/opencode/gateway.ts`)
+### `opencode.Gateway` (`internal/opencode/gateway.go`)
 
 The **only** place in the codebase that talks to the opencode server. Every
-consumer takes an injected `OpencodeGateway` and never builds a URL or calls
-`fetch` for opencode. It wraps `@opencode-ai/sdk`'s `client.v2.*` namespace
-(opencode v2 serves its API under `/api` and requires Basic auth).
+consumer takes a `*Gateway` by injection and never builds a URL or issues a raw
+HTTP call. opencode v2 serves its API under `/api` and uses Basic auth.
 
-```typescript
-interface OpencodeGateway {
-  listSessions(query?): Promise<SessionRef[]>
-  getSession(id): Promise<SessionRef | null>     // null on 404
-  createSession(body?): Promise<SessionRef>
-  children(parentSessionID): Promise<SessionRef[]>
-  messages(id, query?): Promise<any[]>
-  sendPrompt(id, {text, files?}, opts?): Promise<void>
-  abort(id): Promise<void>
-  activeStatuses(): Promise<Record<string, {type: string}>>
-  listPermissions(): Promise<PermissionRequest[]>
-  replyPermission(sessionID, requestID, reply, message?): Promise<void>
-  listQuestions(): Promise<QuestionRequest[]>   // 404 → []
-  replyQuestion(sessionID, requestID, answers): Promise<void>
-  commands(): Promise<CommandRef[]>
-  subscribeEvents(signal?): AsyncIterable<OpencodeEvent>
-  ping(): Promise<void>
-}
-```
+Protocol gotchas — the SDK's own types do not match the server:
 
-**The SDK's own types do not match the server.** Never trust them:
+- The real prompt body field is `text`, not the SDK's declared `prompt`.
+- SSE payloads are read from `data ?? properties`.
+- The SDK does **not** throw on 4xx; a wrong password looks like "no data"
+  unless the response error is checked.
+- Path parameters are passed flat and undeclared params need the `$body_*` /
+  `$query_*` escape hatches when using the SDK wrapper.
 
-- Path parameters are passed **flat** (`{ sessionID }`), not `{ path: { sessionID } }`.
-- Undeclared params are **silently dropped** — use the `$body_*` / `$query_*`
-  escape hatches (`$body_text`, `$body_decision`, `$query_parentID`, …).
-- The SDK does **not** throw on 4xx; it returns `{ error, response }`. Every
-  method must check `res.error` (see `throwIfError` / `httpStatus` in the
-  gateway) or a `401` will look like "no data".
-- The response is the SDK's `{ data, request, response }` wrapping the server
-  body `{ data }` — so the payload is `res.data.data`.
+### `streaming.Processor` (`internal/streaming/processor.go`)
 
-### eventPayload (`src/opencode/events.ts`)
+Consumes the raw SSE stream from opencode and turns events into actions that
+update a `StreamingCard`: text deltas, tool state changes, and the turn-end
+signal. A turn ends on `session.execution.succeeded` — the server does **not**
+emit `session.idle`, and `session.usage.updated` fires per step (it is not a
+turn boundary).
 
-opencode v2 carries SSE payloads under `data`; v1 used `properties`, and the
-SDK's own types are inconsistent about it. `eventPayload(event)` reads
-`data ?? properties` and every event handler goes through it.
+Tool call ids live in `data.id`, the tool name only in `data.name` on
+`session.tool.input.started`; the `id → name` mapping is cached for later tool
+events.
 
-### EventProcessor (`src/streaming/event-processor.ts`)
+### `session.Store` (`internal/session/store.go`)
 
-Consumes the raw SSE stream from opencode and emits structured events: `TextDelta`, `SessionIdle`, `ToolStateChange`, `SubtaskDiscovered`, `QuestionAsked`, `PermissionRequested`. Other services subscribe via `EventListenerMap`.
+SQLite-backed (via `modernc.org/sqlite`, pure Go) mapping from a Feishu chat key
+(`chatID:rootID`) to an opencode session ID, so bindings survive restarts.
+`ValidateAndCleanupStale` drops dead sessions; `Cleanup` uses a 7-day idle TTL
+(shorter TTLs wiped legitimate long-lived bindings).
 
-### SessionManager (`src/session/session-manager.ts`)
+### `feishu.Client` and `feishu.CardRegistry` (`internal/feishu/`)
 
-Discovers live opencode TUI sessions for a working directory. Binds a Feishu thread key (chat ID + thread ID) to a specific session ID, persisting the mapping in SQLite so it survives restarts.
+`Client` wraps Feishu REST + the official `oapi-sdk-go/v3` for QR onboarding and
+the WebSocket long connection. `CardRegistry` persists open streaming cards and
+restores them as **interrupted** on the next start — there is no in-memory card
+to close on shutdown.
 
-### StreamingBridge (`src/handler/streaming-integration.ts`)
+Because the official Go SDK's `ws.Client` only dispatches `type=event` frames and
+silently drops card callbacks, the bridge owns the raw WebSocket connection
+(using the SDK's exported `pbbp2.Frame` codec). Event frames go to the SDK
+`EventDispatcher`; card frames go to `HandleCardAction` / `Poller.HandleAction`.
 
-Buffers `TextDelta` events and updates a single Feishu interactive message in place (serialized to avoid rate limits). The card body is a chronological list of blocks: a text run becomes a markdown element, a run of tool calls becomes a `collapsible_panel` whose header carries the count (`🛠️ 工具 (3)`) and whose body lists one line per call. The card is closed **with** the final text when `SessionIdle` fires — no separate reply card is posted.
+### `interactive.Poller` (`internal/interactive/poller.go`)
+
+Polls for form/question/permission requests and drives the corresponding cards.
+Since opencode 2.1, questions are **forms** (`/api/form`), so there are no
+question endpoints or events to subscribe to.
+
+### `supervisor.Supervisor` (`internal/supervisor/supervisor.go`)
+
+Starts/stops the opencode process on demand with an idle watchdog. Platform
+code is split into `process_unix.go` (`!windows`) and `process_windows.go`.
+On shutdown, the server is stopped only when `ActiveStatuses` is empty.
 
 ---
 
@@ -123,103 +133,140 @@ Buffers `TextDelta` events and updates a single Feishu interactive message in pl
 ### Inbound (Feishu → opencode)
 
 ```
-Feishu WebSocket
-  → FeishuPlugin.gateway.startAccount()
-    → raw event received
-      → ChannelMessagingAdapter.normalizeInbound()
-        → MessageHandler
-          1. MessageDedup: skip if already seen
-          2. SessionManager: resolve or discover session
-          3. Inject Lark context signature (first message per session)
-          4. gateway.sendPrompt(sessionID, { text, files })
-          5. Register SSE listener for this session
-          6. ProgressTracker: show "thinking..." reaction/card in Feishu
+Feishu WebSocket / webhook
+  → Bridge.HandleWebhookMessage / WS handler
+    1. Dedup (event_id 60s, message_id 24h)
+    2. Resolve or discover session via session.Store
+    3. Inject [Lark context] on the first message (chat, sender, attachments)
+    4. gateway.SendPrompt(sessionID, { text, files })
+    5. Register SSE listener + show "thinking" reaction
+    6. Queue serial processing so concurrent replies share one card safely
+```
 
 ### Outbound (opencode → Feishu)
 
 ```
-opencode SSE stream (/api/event)
-  → gateway.subscribeEvents() → EventProcessor: parse raw event → typed event
-    → SessionObserver: fan-out to registered listeners
-      → StreamingBridge
-          TextDelta  → accumulate text, queued in-place card update (throttled)
-          ToolStateChange → per-call status line + grouped count summary
-          SessionIdle → close the card WITH the final text
+gateway.SubscribeEvents (SSE /api/event)
+  → streaming.Processor: raw event → action
+    → Bridge.Run
+       TextDelta        → accumulate text, throttled in-place card PATCH
+       ToolStateChange  → per-call status line + grouped count
+       turn end         → close the card WITH the final text
 ```
+
+Cards are `schema: "2.0"` interactive messages patched in place at
+`/im/v1/messages/{id}`. Feishu card markdown cannot render tables or `#`
+headings — `internal/feishu/markdown.go` rewrites agent output before it goes on
+a card. The card is capped at 180 elements; overflow seals the old card and
+continues in a new one.
+
 ---
 
-## Startup Phases (`src/index.ts`)
+## Startup Phases (`cmd/opencode-lark/main.go`)
 
-1. Load config (`opencode-lark.jsonc` or env vars)
-2. Connect to opencode server (construct `OpencodeGateway`, exponential-backoff retry via `gateway.ping()`, max 10 attempts)
-3. Init SQLite database
-4. Create shared services (SessionManager, EventProcessor, StreamingBridge)
-5. Subscribe to opencode SSE event stream (`gateway.subscribeEvents(signal)`)
-6. Instantiate FeishuPlugin + register with ChannelManager
-7. Start channels (WebSocket) + webhook server (card action callbacks)
-8. Start optional CronService + HeartbeatService
-9. Register SIGTERM/SIGINT handlers for graceful shutdown
+`init` as the first argument runs the setup wizard and exits; otherwise `run()`:
+
+0. **Account & env** — pick a config file (`OPENCODE_LARK_ACCOUNT` or interactive), load its `.env`, then `config.Load`. Missing/invalid credentials open the wizard when a terminal is available.
+1. **Supervisor** — construct the opencode process supervisor and `EnsureRunning` (retries on demand).
+2. **Database** — `session.Open`, validate stale sessions, clean bindings older than 7 days.
+3. **Feishu client & bot identity** — resolve `GetBotInfo` for group @mention filtering, restore open cards via `CardRegistry`, announce a restart.
+4. **Event streams** — `gateway.SubscribeEvents`, warm model limits, start the interactive poller.
+5. **Bridge & WebSocket** — construct `handler.Bridge`, wire the card-action handler, start the Feishu WebSocket.
+6. **Webhook** — start the HTTP callback server (`/health`, `/feishu/webhook`, `/feishu/card/action`).
+7. **Cron/heartbeat & observer** — start scheduled jobs and the external-session observer.
+8. **Signals** — on first SIGINT/SIGTERM, stop the server only if no sessions are active and cancel; a second signal forces an immediate exit.
+
 ---
 
 ## Gotchas
 
-- **The opencode event names are not what the SDK claims.** On v2.0.29+ the real
-  ones are `session.text.delta`, `session.tool.input.started`,
-  `session.tool.called`, `session.tool.success/failed` and
-  `session.execution.succeeded/failed/interrupted`. The SDK's `session.next.*`
-  names do **not** occur in the server binary. The server also does not emit
-  `session.idle` at the end of a normal turn — `session.execution.succeeded` is
-  the turn-end signal, and `EventProcessor` maps it to `SessionIdle`.
-- **A turn is many steps, and `session.usage.updated` fires per step.** It is
-  *not* the turn boundary — closing the card on it truncates the reply after
-  the first tool call. Close on `session.execution.succeeded`. See
-  `src/streaming/AGENTS.md` for the measured event sequence.
-- **Tool call ids live in `data.id`, the tool name in `data.name`** (only on
-  `session.tool.input.started`). `session.tool.called` carries no tool name.
-- **Feishu card markdown cannot render tables or `#` headings.**
-  `toFeishuMarkdown()` (`src/feishu/markdown.ts`) rewrites agent output before
-  it goes on a card.
-- **The SDK does not throw on 4xx.** A wrong `OPENCODE_SERVER_PASSWORD` looks
-  like "the server returned no data" unless the gateway checks `res.error`.
-- **Questions are forms since opencode 2.1.** `/api/question/*` still 404s and
-  no question events are emitted; the `question` tool creates a **form**
-  (`/api/session/{id}/form/{frm}/reply`). `interactive-poller.ts` polls
-  `/api/form`, sends a Feishu form card (select / multi-select / input +
-  submit) and posts the answer back as `form_value`.
-- **`bun` may not be on `PATH`.** The npm scripts go through `scripts/run.sh`,
-  which resolves bun from `~/.bun/bin` as a fallback.
+- **The opencode event names are not what the SDK claims.** v2 emits
+  `session.text.delta`, `session.tool.input.started`, `session.tool.called`,
+  `session.tool.success/failed`, `session.execution.succeeded/failed/interrupted`.
+  The SDK's `session.next.*` names do not occur in the server binary, and there
+  is no `session.idle`.
+- **`session.usage.updated` fires per step.** Closing the card on it truncates
+  the reply after the first tool call; close on `session.execution.succeeded`.
+- **Tool names are only on `session.tool.input.started`** (`data.name`); later
+  tool events carry only `data.id`.
+- **Card callbacks can arrive over the WebSocket long connection, not just the
+  webhook.** Both paths must dedup and route through `Bridge.HandleCardAction`
+  then `Poller.HandleAction` so the ack can carry the updated card.
+- **32-bit `linux/arm` needs an upstream patch.** The release workflow runs
+  `go mod vendor`, replaces `math.MaxInt64` with `int(^uint(0) >> 1)` in
+  `vendor/github.com/larksuite/oapi-sdk-go/v3/service/drive/v1/api_ext.go`,
+  drops the unused `math` import, then builds. A standalone
+  `scripts/patch-sdk-arm.sh` exists for local use but is not in the release path.
+- **No separate card-close on shutdown.** Open cards are persisted and restored
+  as "interrupted" on the next start. `systemd`'s `KillMode=process` lets the
+  detached opencode server survive a bridge restart.
+- **Parsed but not consumed** (kept for config compatibility): `defaultAgent`,
+  `feishu.encryptKey`, `progress.maxDebounceMs`. Use `/agent` and long-connection
+  mode instead. `progress.debounceMs` (default 800 ms) delays the "Typing"
+  reaction.
+- **Runtime verification:** the bridge has only been statically compiled and
+  vetted in development; run an end-to-end check in a safe environment before
+  relying on it in production.
+
 ---
 
 ## Extension Points
 
-### Adding a New Channel
+### Adding a slash command
 
-1. Create `src/channel/{platform}/` directory.
-2. Implement `ChannelPlugin` from `src/channel/types.ts`. Start with `config` (required), then add `gateway`, `messaging`, `outbound` as needed.
-3. In `src/index.ts` Phase 6, instantiate your plugin and call `channelManager.register(yourPlugin)`.
-4. `ChannelManager.startAll()` will call `gateway.startAccount()` for each configured account automatically.
-### Adding a Cron Job
+1. Open `internal/command/handler.go`.
+2. Register the command and aliases in the command table.
+3. If it needs opencode APIs, add the method to `internal/opencode/gateway.go`.
+4. If it renders a card, use the builders in `internal/feishu/cards.go` and
+   register the callback action in the card registry.
 
+### Adding a card button / action
 
-1. Open `src/cron/cron-service.ts`.
-2. Add your job definition to the cron config schema in `src/types.ts`.
-3. Register the new job inside `CronService.start()` with a cron expression and handler function.
+1. Add the action tag and value handling in `internal/handler/bridge.go`
+   (`HandleCardAction`) or `internal/interactive/poller.go` (`HandleAction`).
+2. Build the card with `internal/feishu/cards.go`; make sure the callback
+   response carries the updated card (an empty ack leaves a stale card).
+3. Keep dedup at the outermost layer to avoid double-submits.
+
+### Adding a cron job
+
+1. Open `internal/cron/service.go`.
+2. Add the job definition to the config schema in `internal/config/config.go`.
+3. Register it in `CronService.Run` with a schedule and handler.
 4. Enable it in `opencode-lark.jsonc` under the `cron` key.
 
-### Adding a Heartbeat Check
+### Adding OS-specific behavior
 
-`src/cron/heartbeat.ts` pings the opencode server and optionally posts a status message to a Feishu chat. Extend `HeartbeatService` to check additional endpoints or post richer status cards via `FeishuApiClient`.
+Keep the split in `internal/supervisor/process_unix.go` /
+`process_windows.go`, then verify all seven release targets compile:
+`windows/amd64`, `windows/arm64`, `darwin/amd64`, `darwin/arm64`,
+`linux/amd64`, `linux/arm64`, `linux/arm` (`GOARM=7`).
+
+### Adding a config key
+
+Add it to `internal/config/config.go` (with a default), document it in both
+READMEs, and make sure environment variables override config-file values.
+
+---
 
 ## Environment Variables
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `FEISHU_APP_ID` | yes | | Feishu App ID |
-| `FEISHU_APP_SECRET` | yes | | Feishu App Secret |
-| `OPENCODE_SERVER_URL` | no | `http://localhost:4096` | opencode server URL (v2 serves the API under `/api`) |
-| `OPENCODE_SERVER_USERNAME` | no | `opencode` | Basic-auth username for the opencode server |
-| `OPENCODE_SERVER_PASSWORD` | yes (opencode v2) | | Basic-auth password for the opencode server |
-| `FEISHU_WEBHOOK_PORT` | no | `3001` | Card action callback port |
-| `OPENCODE_CWD` | no | `process.cwd()` | Override session discovery directory |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `FEISHU_APP_ID` | — | Feishu/Lark app ID |
+| `FEISHU_APP_SECRET` | — | App secret |
+| `FEISHU_DOMAIN` | `feishu` | `lark` / `international` selects Lark endpoints |
+| `FEISHU_VERIFICATION_TOKEN` | empty | Webhook token verification |
+| `FEISHU_ENCRYPT_KEY` | empty | Optional encrypt key (parsed, not consumed) |
+| `OPENCODE_SERVER_URL` | `http://127.0.0.1:4096` | opencode server base URL |
+| `OPENCODE_SERVER_USERNAME` | `opencode` | Basic-auth username |
+| `OPENCODE_SERVER_PASSWORD` | empty | Basic-auth password (required for opencode v2) |
+| `OPENCODE_CWD` | process cwd | Directory used for session discovery |
+| `OPENCODE_LARK_CONFIG_DIR` | `~/.config/opencode-lark` | Config directory override |
+| `OPENCODE_LARK_ACCOUNT` | — | Pick one app ID when several `.env.*` files exist |
+| `OPENCODE_FEISHU_PORT` | `3000` | Webhook port alias |
+| `FEISHU_WEBHOOK_PORT` | `3000` | Webhook port (overrides the alias) |
+| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `LOG_FORMAT` | text | `json` for structured logs |
 
 See `.env.example` and `opencode-lark.example.jsonc` for full reference.

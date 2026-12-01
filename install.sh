@@ -12,7 +12,7 @@
 #   bash install.sh help       this list
 #
 # One-liner on a fresh Ubuntu machine:
-#   curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/main/install.sh | bash
 #
 # Reusing an existing Feishu app (no prompts at all):
 #   FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=xxx OPENCODE_SERVER_PASSWORD=xxx bash install.sh
@@ -156,9 +156,9 @@ resolve_repo() {
   if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   fi
-  if [ -n "$script_dir" ] && [ -f "$script_dir/src/index.ts" ]; then
+  if [ -n "$script_dir" ] && [ -f "$script_dir/cmd/opencode-lark/main.go" ]; then
     REPO="$script_dir"
-  elif [ -f "$PWD/src/index.ts" ] && [ -f "$PWD/package.json" ]; then
+  elif [ -f "$PWD/cmd/opencode-lark/main.go" ] && [ -f "$PWD/go.mod" ]; then
     REPO="$PWD"
   else
     REPO="${OPENCODE_LARK_DIR:-$HOME/opencode-lark}"
@@ -215,7 +215,7 @@ ensure_repo() {
   # but it still fills REPO with the default location — which may already be a
   # clone from an earlier run.
   resolve_repo || true
-  if [ -f "$REPO/src/index.ts" ]; then
+  if [ -f "$REPO/cmd/opencode-lark/main.go" ]; then
     REPO="$(cd "$REPO" && pwd)"
     ok "仓库: $REPO"
     update_clone
@@ -235,10 +235,10 @@ ensure_repo() {
   say "克隆 opencode-lark 到 $REPO"
   # HTTPS by default: the repository is public, and SSH would ask for a host
   # key / a key that may not exist, which a piped installer cannot answer.
-  # Clone the Go branch: the main branch still ships the Bun-era scripts and
-  # systemd unit, which would overwrite the fixes this installer relies on.
+  # `main` is the Go implementation. The original Bun/TS version lives on the
+  # `legacy-js` branch and is no longer installed.
   local url="${OPENCODE_LARK_REPO_URL:-https://github.com/idealisan/opencode-lark.git}"
-  local branch="${OPENCODE_LARK_BRANCH:-go}"
+  local branch="${OPENCODE_LARK_BRANCH:-main}"
   case "$url" in
     git@*|ssh://*)
       export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o StrictHostKeyChecking=accept-new}"
@@ -258,9 +258,8 @@ ensure_repo() {
 }
 
 # ── Tools ────────────────────────────────────────────────────────────────────
-# The bridge itself is a single static Go binary. Bun/Node is NOT installed
-# by this script any more; only the optional idle-restart notification helper
-# uses it, and degrades to a no-op when absent.
+# The bridge is a single static Go binary. No Bun / Node.js is installed or
+# required anywhere in the install path.
 detect_platform() {
   local os arch
   case "$(uname -s)" in
@@ -640,7 +639,7 @@ do_install() {
 do_config() {
   resolve_repo || true
   BRIDGE_BIN="$REPO/opencode-lark"
-  if [ ! -f "$REPO/src/index.ts" ]; then
+  if [ ! -f "$REPO/cmd/opencode-lark/main.go" ]; then
     die "找不到仓库（$REPO），先运行 install.sh install"
   fi
   require_bridge
@@ -692,7 +691,7 @@ do_config() {
 do_update() {
   resolve_repo || true
   BRIDGE_BIN="$REPO/opencode-lark"
-  if [ ! -f "$REPO/src/index.ts" ]; then
+  if [ ! -f "$REPO/cmd/opencode-lark/main.go" ]; then
     die "找不到仓库（$REPO），先运行 install.sh install"
   fi
 

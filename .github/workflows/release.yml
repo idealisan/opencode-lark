@@ -15,42 +15,6 @@ permissions:
   contents: write
 
 jobs:
-  # ── JS / Bun source distribution ─────────────────────────────────────────
-  js:
-    name: Build JS artifact
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Resolve tag
-        id: tag
-        run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Package source
-        run: |
-          set -e
-          TAG="${{ steps.tag.outputs.value }}"
-          mkdir -p dist
-          # Explicit file list: never bundle .env (contains secrets), node_modules, data, .git.
-          tar -czf "dist/opencode-lark-js-${TAG}.tar.gz" \
-            src bin scripts packaging \
-            package.json bun.lock install.sh start.sh \
-            README.md README.zh-CN.md AGENTS.md CHANGELOG.md CONTRIBUTING.md LICENSE \
-            opencode-lark.example.jsonc .env.example tsconfig.json vitest.config.ts
-          (cd dist && zip -q "opencode-lark-js-${TAG}.zip" "opencode-lark-js-${TAG}.tar.gz")
-          # Provide a checksum file for both artifacts.
-          (cd dist && sha256sum "opencode-lark-js-${TAG}.tar.gz" "opencode-lark-js-${TAG}.zip" > "opencode-lark-js-${TAG}.sha256")
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: js
-          path: dist/*
-
   # ── Go: 3 OS × 2 arch + linux/armv7 ──────────────────────────────────────
   go:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
@@ -114,7 +78,7 @@ jobs:
   # ── Publish GitHub Release ────────────────────────────────────────────────
   release:
     name: Publish release
-    needs: [js, go]
+    needs: [go]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

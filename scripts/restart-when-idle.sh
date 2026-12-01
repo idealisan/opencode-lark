@@ -10,8 +10,8 @@
 #   OPENCODE_SERVER_PASSWORD  Basic-auth password (default: opencode)
 #   OPENCODE_SERVER_USERNAME  Basic-auth username (default: opencode)
 #
-# The chat the bridge last served gets two messages: one right before the
-# restart and one once the webhook port answers again.
+# The chat the bridge last served gets a "restart done" message once the
+# webhook port answers again, via the restart-pending.json marker below.
 
 set -e
 
@@ -21,15 +21,6 @@ PASSWORD="${OPENCODE_SERVER_PASSWORD:-}"
 SESSION="${1:-}"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-BUN="${BUN:-$(command -v bun 2>/dev/null || true)}"
-if [ -z "$BUN" ] && [ -x "$HOME/.bun/bin/bun" ]; then
-  BUN="$HOME/.bun/bin/bun"
-fi
-
-notify() {
-  [ -n "$BUN" ] || return 0
-  "$BUN" "$REPO/scripts/notify-feishu.ts" "$1" >/dev/null 2>&1 || true
-}
 
 # A message sent with "send after this turn" waits in the session's inbox.
 # Restarting while it is still there would drop the card that should show its
@@ -79,8 +70,6 @@ while :; do
     exit 0
   fi
 done
-
-notify "🔄 opencode-lark 即将重启（本轮和排队消息都已结束），稍等…"
 
 # The script dies when systemd tears down the service cgroup, so the "done"
 # message is sent by the new process: leave it a marker to read.

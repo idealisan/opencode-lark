@@ -2,7 +2,7 @@
 
 A **single-binary bridge** between Feishu/Lark group chats and a local [opencode](https://github.com/opencode-ai/opencode) server. Messages from a chat are sent to opencode as prompts; the agent's reply streams back into one Feishu interactive card that is updated in place.
 
-This branch is the **Go rewrite**. It has no Bun / Node.js / CGO dependency — just one static executable.
+This project has no Bun / Node.js / CGO dependency — just one static executable. The original TypeScript/Bun implementation is preserved on the [`legacy-js`](https://github.com/idealisan/opencode-lark/tree/legacy-js) branch and is no longer developed.
 
 ## Features
 
@@ -23,12 +23,12 @@ Prebuilt binaries from the [latest release](https://github.com/idealisan/opencod
 | macOS | ✅ | ✅ | — |
 | Linux | ✅ | ✅ | ✅ |
 
-Each binary has a `.sha256` sidecar. A JS source bundle (`.tar.gz` / `.zip`) is also published, but this branch's documentation covers only the Go version.
+Each binary has a `.sha256` sidecar.
 
 ## One-line install (Linux / macOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/go/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/idealisan/opencode-lark/main/install.sh | bash
 ```
 
 The installer downloads the matching static binary from GitHub Releases, runs
@@ -48,7 +48,7 @@ Update later with `bash ~/opencode-lark/install.sh update`.
 Requires **Go 1.27+**.
 
 ```bash
-git clone -b go https://github.com/idealisan/opencode-lark.git
+git clone https://github.com/idealisan/opencode-lark.git
 cd opencode-lark
 make build          # → ./opencode-lark (statically linked, ~11–12 MB)
 make vet            # static checks
@@ -180,6 +180,8 @@ Shared
 
 Protocol notes: opencode v2 serves `/api` with Basic auth; `sendPrompt` posts the `text` field (not `prompt`); SSE payloads are read from `data ?? properties`; a turn ends on `session.execution.succeeded`, while `session.usage.updated` fires per step. Feishu cards are `schema: "2.0"` interactive messages patched at `/im/v1/messages/{id}`.
 
+See [AGENTS.md](AGENTS.md) for the full architecture guide and [GO.md](GO.md) for implementation notes.
+
 ## Development
 
 ```bash
@@ -196,4 +198,4 @@ The release workflow (`.github/workflows/release.yml`) builds all artifacts when
 - Cards are capped at 180 elements; longer replies spill into a new card.
 - `defaultAgent` and `feishu.encryptKey` are parsed for compatibility but not consumed. Use `/agent` to switch agents and long-connection mode instead of event encryption. `progress.debounceMs` (default 800 ms) controls the delay before the "Typing" reaction appears; `maxDebounceMs` is not used.
 - On shutdown the bridge stops the opencode server only when no session is active; open cards are persisted and restored as "interrupted" on the next start. A second `SIGINT` / `SIGTERM` forces an immediate exit.
-- This branch is documented for the Go version only; the TypeScript implementation lives on `main`.
+- The original TypeScript/Bun implementation is preserved on the `legacy-js` branch; `main` is the Go version.

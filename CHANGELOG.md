@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased (2026-12-01)
+
+### Changed
+- `main` 分支已完全移除 Bun / Node.js / TypeScript 代码与构建流程，仅保留 Go 实现；CI 与 Release workflow 不再构建 JS 制品。原 TypeScript/Bun 实现保留在 `legacy-js` 分支，不再开发。
+- 项目文档（README 中英双语、AGENTS.md、CONTRIBUTING.md、GO.md）全部更新为 Go 版本。
+
 ## 0.6.14 (2026-11-30)
 
 ### Fixed
@@ -33,7 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **飞书限流**：识别 429/99991400，按 `Retry-After` 或指数退避重试（≤3 次），原来卡片 PATCH 遇限流直接停更。
 - **会话连接结果卡**：`/connect` 成功后卡片原地更新为「🔗 会话已连接」并显示 session ID/标题/目录（原来是易错过的 toast，或无反馈）。
 - **防抖/配置**：`progress.debounceMs` 现在控制 Typing 表情延迟（默认 800ms）；`messageDebounceMs` 默认 0（关闭，与 JS 一致）。
-- **安装器 Go 化**：`install.sh` 不再依赖 Bun，改为从 GitHub Releases 下载静态二进制（校验 sha256、失败回退 `go build`），systemd `ExecStart` 指向二进制；默认 clone 的仓库改为 `idealisan/opencode-lark` 的 `go` 分支。
+- **安装器 Go 化**：`install.sh` 不再依赖 Bun，改为从 GitHub Releases 下载静态二进制（校验 sha256、失败回退 `go build`），systemd `ExecStart` 指向二进制；默认 clone 的仓库改为 `idealisan/opencode-lark`。
 - **端口/关闭/校验**：示例与 `restart-when-idle.sh` 的 5096 改为 4096，未配置 server.args 时从 URL 解析端口；优雅关闭先看活跃会话再决定是否停 server，第二次信号强退；补齐 env 覆盖与配置 Validate()；多账号非交互支持 `OPENCODE_LARK_ACCOUNT`。
 - **文档/CI**：README 中英双语改 `releases/latest`、补命令别名与配置项；GO.md 修正过时描述；CI 新增 Go build/vet/test job。
 
@@ -69,8 +75,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## 0.6.0 (2026-11-30)
 
 ### Added
-- **Go 重写版**（`go` 分支）：单二进制、无 bun/Node.js/CGO 依赖。含完整初始化向导（平台选择 + 终端二维码扫码）、opencode 网关与 SSE、Feishu REST/ WebSocket（protobuf pbbp2）、流式卡片、斜杠命令、表单/权限/问答轮询、Webhook 回调、进程自动启停、附件处理、子代理追踪、Cron/心跳、多账号选择等，功能对标原 TypeScript 版。
-- **多平台 Release**：`.github/workflows/release.yml` 在 push `v*` tag 时构建 JS 源码包与 7 个平台的 Go 二进制（Windows/macOS/Linux × amd64/arm64，另加 Linux armv7），并附带 sha256 校验文件。
+- **Go 重写版**（现 `main` 分支）：单二进制、无 bun/Node.js/CGO 依赖。含完整初始化向导（平台选择 + 终端二维码扫码）、opencode 网关与 SSE、Feishu REST/ WebSocket（protobuf pbbp2）、流式卡片、斜杠命令、表单/权限/问答轮询、Webhook 回调、进程自动启停、附件处理、子代理追踪、Cron/心跳、多账号选择等，功能对标原 TypeScript 版。
+- **多平台 Release**：`.github/workflows/release.yml` 在 push `v*` tag 时构建 7 个平台的 Go 二进制（Windows/macOS/Linux × amd64/arm64，另加 Linux armv7），并附带 sha256 校验文件。
 - 平台选择加入初始化向导（Feishu / Lark），避免 Lark 用户被写成飞书配置。
 
 ### Fixed

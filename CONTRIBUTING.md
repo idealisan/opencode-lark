@@ -1,6 +1,6 @@
 # Contributing to opencode-lark (Go)
 
-Thanks for your interest in contributing. This branch contains the **Go implementation**; see [README.md](README.md) for usage and [GO.md](GO.md) for technical notes.
+Thanks for your interest in contributing. This repository contains the **Go implementation**; see [README.md](README.md) for usage and [GO.md](GO.md) for technical notes. The original TypeScript/Bun implementation is preserved on the `legacy-js` branch and is no longer developed.
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@ Thanks for your interest in contributing. This branch contains the **Go implemen
 ## Dev setup
 
 ```bash
-git clone -b go https://github.com/idealisan/opencode-lark.git
+git clone https://github.com/idealisan/opencode-lark.git
 cd opencode-lark
 go mod download
 
@@ -74,7 +74,7 @@ CGO_ENABLED=0 GOOS=linux   GOARCH=arm   GOARM=7 go build -o opencode-lark-linux-
 2. Make focused commits.
 3. Run `gofmt -w cmd/ internal/`, `make vet` and `make build`; all must pass.
 4. Cross-compile at least the platform you changed if touching platform code.
-5. Push and open a PR against the `go` branch.
+5. Push and open a PR against the `main` branch.
 6. Describe what changed and why, and link related issues.
 
 ## Reporting bugs
@@ -88,4 +88,4 @@ Open an issue with:
 
 ## Releasing
 
-Push a `v*` tag. `.github/workflows/release.yml` builds the JS source bundle and seven Go binaries, then publishes them as a GitHub Release with sha256 checksums.
+Push a `v*` tag. `.github/workflows/release.yml` builds seven Go binaries and publishes them as a GitHub Release with sha256 checksums. The original JS source bundle is no longer built on `main`; it is available on the `legacy-js` branch.
